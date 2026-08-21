@@ -1,0 +1,1468 @@
+<?php
+/*
+Plugin Name: SearchX for WooCommerce
+Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
+Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
+Version: 2.5.1
+Author: SearchX
+Author URI: https://searchxengine.ai
+License: GPLv2 or later
+License URI: https://www.gnu.org/licenses/gpl-2.0.html
+Requires Plugins: woocommerce
+Requires at least: 6.5
+Requires PHP: 7.4
+WC requires at least: 8.0
+WC tested up to: 10.9
+Text Domain: searchx-for-woocommerce
+*/
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+define('SEARCHX_PLUGIN_VERSION', '2.5.1');
+define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
+define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
+define('SEARCHX_BROWSER_PROXY_API_KEY', 'searchx-wordpress-proxy');
+
+// SearchX renders shortcodes, proxies API calls, and uses standard
+// WooCommerce/YITH APIs for shopper actions. It never reads or writes orders,
+// so it is safe with HPOS and the Cart/Checkout block experiences.
+add_action('before_woocommerce_init', 'searchx_declare_wc_compatibility');
+function searchx_declare_wc_compatibility() {
+    if (class_exists('\Automattic\WooCommerce\Utilities\FeaturesUtil')) {
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('cart_checkout_blocks', __FILE__, true);
+    }
+}
+
+/**
+ * Number of SearchX roots pre-registered for each shortcode type.
+ *
+ * @return int
+ */
+function searchx_root_count() {
+    $saved   = absint(get_option('searchx_root_count', 0));
+    $default = $saved > 0 ? $saved : 3;
+
+    return max(1, absint(apply_filters('searchx_root_count', $default)));
+}
+
+/**
+ * Normalize filtered root IDs before shortcode rendering and SDK config.
+ *
+ * @param mixed $roots Filtered root list.
+ * @return array
+ */
+function searchx_normalize_roots($roots) {
+    if (!is_array($roots)) {
+        return array();
+    }
+
+    $normalized = array();
+
+    foreach ($roots as $root) {
+        if (!is_scalar($root)) {
+            continue;
+        }
+
+        $root = trim((string) $root);
+
+        if ('' === $root) {
+            continue;
+        }
+
+        $normalized[] = $root;
+    }
+
+    return array_values(array_unique($normalized));
+}
+
+/**
+ * Fixed SearchBar root IDs the SDK will mount into.
+ *
+ * @return array
+ */
+function searchx_bar_roots() {
+    $roots = array('search-bar');
+
+    for ($i = 2; $i <= searchx_root_count(); $i++) {
+        $roots[] = 'search-bar-' . $i;
+    }
+
+    return searchx_normalize_roots(apply_filters('searchx_bar_roots', $roots));
+}
+
+/**
+ * Fixed SearchPage root IDs the SDK will mount into.
+ *
+ * @return array
+ */
+function searchx_page_roots() {
+    $roots = array('search-page');
+
+    for ($i = 2; $i <= searchx_root_count(); $i++) {
+        $roots[] = 'search-page-' . $i;
+    }
+
+    return searchx_normalize_roots(apply_filters('searchx_page_roots', $roots));
+}
+
+/**
+ * Resolve text with the precedence: saved setting > wp-config constant > default.
+ *
+ * @param string $option_name Option key saved by the settings tab.
+ * @param string $constant_name SEARCHX_* constant name, or '' if none applies.
+ * @param string $default Value used when neither a setting nor a constant exists.
+ * @return string
+ */
+function searchx_resolve_text($option_name, $constant_name, $default) {
+    $value = get_option($option_name, '');
+
+    // Intentional: an admin-saved empty string falls through to constant/default.
+    // To intentionally blank a constant from the UI, use the searchx_config filter.
+    if (is_string($value) && '' !== trim($value)) {
+        return $value;
+    }
+
+    if ('' !== $constant_name && defined($constant_name)) {
+        $constant_value = constant($constant_name);
+
+        if (is_scalar($constant_value) && '' !== trim((string) $constant_value)) {
+            return (string) $constant_value;
+        }
+    }
+
+    return (string) $default;
+}
+
+/**
+ * Resolve a boolean toggle saved by the settings tab.
+ *
+ * @param string $option_name Option key saved by the settings tab.
+ * @param bool   $default Value used before the tab has ever been saved.
+ * @return bool
+ */
+function searchx_resolve_bool($option_name, $default) {
+    $value = get_option($option_name, null);
+
+    if (null === $value) {
+        return $default;
+    }
+
+    if (function_exists('wc_string_to_bool')) {
+        return wc_string_to_bool($value);
+    }
+
+    return in_array($value, array('yes', 'true', '1', 1, true), true);
+}
+
+/**
+ * Resolved SearchX configuration (credentials, URLs, SDK settings).
+ *
+ * @return array
+ */
+function searchx_config() {
+    return apply_filters(
+        'searchx_config',
+        array(
+            'app_id'            => searchx_resolve_text('searchx_app_id', 'SEARCHX_APP_ID', ''),
+            'api_key'           => searchx_resolve_text('searchx_api_key', 'SEARCHX_API_KEY', ''),
+            'api_page_url'      => searchx_resolve_text('searchx_api_page_url', 'SEARCHX_API_PAGE_URL', SEARCHX_DEFAULT_API_PAGE_URL),
+            // The SDK always loads from the official SearchX CDN. Custom widget
+            // CSS and translations are configured in the SearchX admin and
+            // delivered to the SDK via the search-settings API at runtime.
+            'sdk_url'           => SEARCHX_DEFAULT_SDK_URL,
+            'default_language'  => searchx_resolve_text('searchx_default_language', 'SEARCHX_DEFAULT_LANGUAGE', 'en'),
+            'settings'          => array(
+                // Layout & behaviour
+                'platform'               => 'custom',
+                'compactPagination'      => searchx_resolve_bool('searchx_compact_pagination', true),
+                'defaultProductsPerPage' => absint(searchx_resolve_text('searchx_default_products_per_page', '', '24')),
+                'searchPageURL'          => searchx_resolve_text('searchx_search_page_url', '', '/searchx'),
+                'mobileViewPort'         => searchx_resolve_text('searchx_mobile_viewport', '', '900px'),
+                'defaultPlaceholder'     => searchx_resolve_text('searchx_default_placeholder', '', ''),
+
+                // Search bar popup
+                'showPopupAddToCart'     => searchx_resolve_bool('searchx_show_popup_add_to_cart', false),
+                'showPopupSearchIcon'    => searchx_resolve_bool('searchx_show_popup_search_icon', true),
+
+                // Product cards
+                'showBrand'              => searchx_resolve_bool('searchx_show_brand', true),
+                'showSizes'              => searchx_resolve_bool('searchx_show_sizes', true),
+                'showColor'              => searchx_resolve_bool('searchx_show_color', true),
+                'showDescription'        => searchx_resolve_bool('searchx_show_description', false),
+                'showSalePrice'          => searchx_resolve_bool('searchx_show_sale_price', false),
+                'showAddToCartButton'    => searchx_resolve_bool('searchx_show_add_to_cart_button', true),
+                'wishlistEnabled'        => searchx_resolve_bool('searchx_wishlist_enabled', true),
+                'cartButtonText'         => searchx_resolve_text('searchx_cart_button_text', '', ''),
+                'wishlistButtonText'     => searchx_resolve_text('searchx_wishlist_button_text', '', ''),
+
+                // Filter sidebar
+                'showBrandFacet'         => searchx_resolve_bool('searchx_show_brand_facet', true),
+                'showCategoryFacet'      => searchx_resolve_bool('searchx_show_category_facet', true),
+                'showPriceRangeFilter'   => searchx_resolve_bool('searchx_show_price_range_filter', true),
+                'showOnSaleFacet'        => searchx_resolve_bool('searchx_show_on_sale_facet', false),
+                'showSizeFilter'         => searchx_resolve_bool('searchx_show_size_filter', true),
+                'showColorFilter'        => searchx_resolve_bool('searchx_show_color_filter', true),
+
+                // AI search
+                'aiSearchEnabled'        => searchx_resolve_bool('searchx_ai_search_enabled', false),
+            ),
+        )
+    );
+}
+
+/**
+ * Public config passed to SearchXSDK.init().
+ *
+ * @return array
+ */
+function searchx_browser_config() {
+    $config   = searchx_config();
+    $settings = $config['settings'];
+
+    // Strip empty optional text settings so the SDK can apply its own defaults.
+    foreach (array('defaultPlaceholder', 'cartButtonText', 'wishlistButtonText') as $optional_key) {
+        if (isset($settings[$optional_key]) && '' === trim((string) $settings[$optional_key])) {
+            unset($settings[$optional_key]);
+        }
+    }
+
+    $sdk_config = array(
+        'app_id'     => $config['app_id'],
+        'api_key'    => SEARCHX_BROWSER_PROXY_API_KEY,
+        'apiPageURL' => searchx_proxy_url(),
+        'settings'   => $settings,
+        'components' => array(
+            'SearchBar'  => array('roots' => searchx_bar_roots()),
+            'SearchPage' => array('roots' => searchx_page_roots()),
+        ),
+        'woocommerce' => array(
+            'wishlistAddUrl' => esc_url_raw(rest_url('searchx/v1/wishlist/add')),
+            'restNonce'      => wp_create_nonce('wp_rest'),
+        ),
+    );
+
+    if (!empty($config['default_language'])) {
+        $sdk_config['defaultLanguage'] = $config['default_language'];
+    }
+
+    return apply_filters('searchx_browser_config', $sdk_config, $config);
+}
+
+/**
+ * REST API URL exposed to the browser for SearchX requests.
+ *
+ * @return string
+ */
+function searchx_proxy_url() {
+    return esc_url_raw(wp_make_link_relative(rest_url('searchx/v1/proxy')));
+}
+
+/**
+ * Allow SDK analytics/session headers if the REST API is called cross-origin.
+ *
+ * @param array $headers Allowed CORS request headers.
+ * @return array
+ */
+function searchx_allowed_cors_headers($headers) {
+    $headers[] = 'X-Session-ID';
+
+    return array_values(array_unique($headers));
+}
+add_filter('rest_allowed_cors_headers', 'searchx_allowed_cors_headers');
+
+/**
+ * Whether enough configuration exists to load the CDN SDK.
+ *
+ * @return bool
+ */
+function searchx_is_configured() {
+    $config = searchx_config();
+
+    return '' !== trim((string) $config['app_id'])
+        && '' !== trim((string) $config['api_key'])
+        && '' !== trim((string) $config['api_page_url'])
+        && '' !== trim((string) $config['sdk_url']);
+}
+
+/**
+ * Whether the current request appears to contain a SearchX shortcode.
+ *
+ * @return bool
+ */
+function searchx_current_request_has_shortcode() {
+    // Best-effort hint for pre-enqueueing during wp_enqueue_scripts. This only
+    // inspects post_content, so shortcodes inside template parts, reusable
+    // blocks, FSE templates, or widgets won't be detected here. The shortcode
+    // callbacks call searchx_enqueue_assets() directly as a lazy fallback; when
+    // that happens after wp_head has fired, WordPress prints the enqueued
+    // 'searchx-integration' style (and its inline CSS) via the late-styles pass
+    // in the footer.
+    if (!is_singular()) {
+        return false;
+    }
+
+    $post = get_post();
+
+    if (!$post || empty($post->post_content)) {
+        return false;
+    }
+
+    return has_shortcode($post->post_content, 'searchx_bar')
+        || has_shortcode($post->post_content, 'searchx_page');
+}
+
+/**
+ * Register the public proxy endpoint used by the browser SDK.
+ */
+function searchx_register_rest_routes() {
+    $route_args = array(
+        'methods'             => array('GET', 'POST'),
+        'callback'            => 'searchx_proxy_request',
+        'permission_callback' => '__return_true',
+    );
+
+    register_rest_route('searchx/v1', '/proxy', $route_args);
+    register_rest_route('searchx/v1', '/proxy/(?P<searchx_path>.*)', $route_args);
+
+    register_rest_route(
+        'searchx/v1',
+        '/wishlist/add',
+        array(
+            'methods'             => 'POST',
+            'callback'            => 'searchx_add_to_wishlist_request',
+            'permission_callback' => 'searchx_wishlist_permission_check',
+        )
+    );
+}
+add_action('rest_api_init', 'searchx_register_rest_routes');
+
+/**
+ * Validate same-site REST nonce and rate-limit wishlist writes.
+ *
+ * @param WP_REST_Request $request REST request.
+ * @return true|WP_Error
+ */
+function searchx_wishlist_permission_check($request) {
+    $nonce = (string) $request->get_header('x_wp_nonce');
+
+    if ('' === $nonce || !wp_verify_nonce($nonce, 'wp_rest')) {
+        return new WP_Error(
+            'searchx_wishlist_invalid_nonce',
+            __('SearchX wishlist request is not authorized.', 'searchx-for-woocommerce'),
+            array('status' => 403)
+        );
+    }
+
+    $retry_after = searchx_wishlist_rate_limit();
+
+    if ($retry_after > 0) {
+        return new WP_Error(
+            'searchx_wishlist_rate_limited',
+            __('SearchX wishlist rate limit exceeded.', 'searchx-for-woocommerce'),
+            array(
+                'status'      => 429,
+                'retry_after' => $retry_after,
+            )
+        );
+    }
+
+    return true;
+}
+
+/**
+ * Extract the SearchX unique_id from an SDK event product payload.
+ *
+ * @param mixed $product Product payload from the SDK.
+ * @return string
+ */
+function searchx_product_unique_id($product) {
+    if (!is_array($product)) {
+        return '';
+    }
+
+    return isset($product['unique_id']) && is_scalar($product['unique_id'])
+        ? trim((string) $product['unique_id'])
+        : '';
+}
+
+/**
+ * Resolve a WooCommerce product from SearchX unique_id as product ID.
+ *
+ * @param mixed $product Product payload from the SDK.
+ * @return WC_Product|false
+ */
+function searchx_resolve_woocommerce_product($product) {
+    if (!function_exists('wc_get_product')) {
+        return false;
+    }
+
+    $unique_id = searchx_product_unique_id($product);
+
+    if ('' === $unique_id || !ctype_digit($unique_id)) {
+        return false;
+    }
+
+    return wc_get_product(absint($unique_id));
+}
+
+/**
+ * Add a SearchX product to YITH WooCommerce Wishlist when available.
+ *
+ * @param WP_REST_Request $request REST request.
+ * @return WP_REST_Response|WP_Error
+ */
+function searchx_add_to_wishlist_request($request) {
+    if (!function_exists('YITH_WCWL') || !method_exists(YITH_WCWL(), 'add')) {
+        return new WP_Error(
+            'searchx_yith_wishlist_unavailable',
+            __('YITH WooCommerce Wishlist is not active.', 'searchx-for-woocommerce'),
+            array('status' => 501)
+        );
+    }
+
+    $params      = $request->get_json_params();
+    $product     = isset($params['product']) ? $params['product'] : array();
+    $woo_product = searchx_resolve_woocommerce_product($product);
+
+    if (!$woo_product) {
+        return new WP_Error(
+            'searchx_woocommerce_product_not_found',
+            __('The SearchX product unique_id could not be matched to a WooCommerce product ID.', 'searchx-for-woocommerce'),
+            array('status' => 404)
+        );
+    }
+
+    $product_id = $woo_product->get_id();
+    $result     = YITH_WCWL()->add(array('product_id' => $product_id));
+
+    if (is_wp_error($result)) {
+        return new WP_Error(
+            'searchx_yith_add_to_wishlist_failed',
+            $result->get_error_message(),
+            array('status' => 409)
+        );
+    }
+
+    if (false === $result) {
+        return new WP_Error(
+            'searchx_yith_add_to_wishlist_failed',
+            __('YITH WooCommerce Wishlist could not add this product.', 'searchx-for-woocommerce'),
+            array('status' => 409)
+        );
+    }
+
+    return new WP_REST_Response(
+        array(
+            'success'    => true,
+            'product_id' => $product_id,
+        ),
+        200
+    );
+}
+
+/**
+ * Upstream paths the proxy is allowed to forward to.
+ *
+ * Returned as PCRE patterns matched against the URL-decoded path. Keeps the
+ * proxy from being used as a general-purpose relay against the SearchX API
+ * with the merchant's private key — only the endpoints the SDK actually calls
+ * are reachable. In particular `/analytics/{app_id}` (analytics READ) is not
+ * in the default allowlist.
+ *
+ * @return array
+ */
+function searchx_proxy_allowed_paths() {
+    return apply_filters(
+        'searchx_proxy_allowed_paths',
+        array(
+            '#^instant-search$#',
+            '#^instant-search/multi$#',
+            '#^analytics$#',
+            '#^applications/authenticate$#',
+            '#^applications/[A-Za-z0-9_-]+/analytics$#',
+            '#^applications/[A-Za-z0-9_-]+/search-settings$#',
+        )
+    );
+}
+
+/**
+ * Hostnames the proxy is allowed to forward to.
+ *
+ * The proxy attaches the merchant's private API key to every upstream call, so
+ * the destination host is constrained to known SearchX endpoints. Without this
+ * a compromised admin could repoint `api_page_url` at an internal service
+ * (e.g. a cloud metadata endpoint) or an attacker-controlled host and harvest
+ * the key from the forwarded Authorization header. `wp_http_validate_url()`
+ * already blocks RFC1918 and loopback, but not link-local metadata IPs, IPv6
+ * private ranges, or external domains — this closes that gap.
+ *
+ * Self-hosted / white-label deployments can extend the list via the filter.
+ *
+ * @return array
+ */
+function searchx_proxy_allowed_hosts() {
+    return apply_filters(
+        'searchx_proxy_allowed_hosts',
+        array(
+            'admin.searchxengine.ai',
+            'staging.searchxengine.ai',
+        )
+    );
+}
+
+/**
+ * Best-effort client IP for proxy rate-limiting buckets.
+ *
+ * REMOTE_ADDR by default. Sites behind a trusted reverse proxy can opt in to
+ * a different header (e.g. HTTP_X_FORWARDED_FOR) via the
+ * `searchx_proxy_client_ip_header` filter.
+ *
+ * @return string
+ */
+function searchx_get_client_ip() {
+    $remote = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : '';
+
+    $trusted_header = preg_replace('/[^A-Za-z0-9_]/', '', (string) apply_filters('searchx_proxy_client_ip_header', ''));
+
+    if ('' !== $trusted_header && !empty($_SERVER[$trusted_header])) {
+        $trusted_value = sanitize_text_field(wp_unslash($_SERVER[$trusted_header]));
+        $candidate     = trim(explode(',', $trusted_value)[0]);
+        if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+            return $candidate;
+        }
+    }
+
+    return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '';
+}
+
+/**
+ * Increment a fixed-window rate-limit counter and return its post-increment
+ * value.
+ *
+ * Uses `wp_cache_incr()` when a persistent object cache is available so the
+ * read-modify-write is atomic. Without one it falls back to transients, where
+ * a burst from a single IP can briefly exceed the cap at the window boundary —
+ * acceptable degradation for installs with no object cache.
+ *
+ * @param string $key    Counter cache key.
+ * @param int    $window Bucket lifetime in seconds.
+ * @return int Count including the current request.
+ */
+function searchx_proxy_rate_limit_hit($key, $window) {
+    if (wp_using_ext_object_cache()) {
+        $count = wp_cache_incr($key, 1, 'searchx');
+
+        if (false === $count) {
+            wp_cache_add($key, 0, 'searchx', $window * 2);
+            $count = wp_cache_incr($key, 1, 'searchx');
+        }
+
+        return max(1, (int) $count);
+    }
+
+    $count = (int) get_transient($key) + 1;
+    set_transient($key, $count, $window * 2);
+
+    return $count;
+}
+
+/**
+ * Fixed-window rate limit for local wishlist writes.
+ *
+ * @return int Seconds to wait before retrying, or 0 when within the limit.
+ */
+function searchx_wishlist_rate_limit() {
+    $window = (int) apply_filters('searchx_wishlist_rate_limit_window', 60);
+
+    if ($window <= 0) {
+        return 0;
+    }
+
+    $ip = searchx_get_client_ip();
+
+    if ('' === $ip) {
+        $identity = 'unknown';
+        $max      = (int) apply_filters('searchx_wishlist_rate_limit_unknown_max', 5);
+    } else {
+        $identity = $ip;
+        $max      = (int) apply_filters('searchx_wishlist_rate_limit_max', 30);
+    }
+
+    if ($max <= 0) {
+        return 0;
+    }
+
+    $bucket   = (int) floor(time() / $window);
+    $reset_in = max(1, ($bucket + 1) * $window - time());
+    $key      = 'searchx_wl_' . md5($identity . '|' . $bucket);
+
+    return searchx_proxy_rate_limit_hit($key, $window) > $max ? (int) $reset_in : 0;
+}
+
+/**
+ * Fixed-window rate limit on the proxy route.
+ *
+ * Enforces three buckets in one fixed window:
+ *  - per client IP (default 120 req/min, matching SearchX's own per-IP limit
+ *    so the proxy never rejects traffic upstream would have accepted);
+ *  - a single shared bucket for requests with no usable client IP, so a
+ *    suppressed `REMOTE_ADDR` fails closed into a low cap instead of bypassing
+ *    the limiter entirely;
+ *  - a global per-install ceiling, so a distributed attack across many IPs
+ *    can't burn the merchant's whole upstream quota (every proxied request
+ *    reaches SearchX from the one WordPress server IP).
+ *
+ * Caps and window are filterable via `searchx_proxy_rate_limit_max`,
+ * `searchx_proxy_rate_limit_unknown_max`, `searchx_proxy_rate_limit_global_max`
+ * and `searchx_proxy_rate_limit_window`.
+ *
+ * @return int Seconds to wait before retrying, or 0 when within all limits.
+ */
+function searchx_proxy_rate_limit() {
+    $window = (int) apply_filters('searchx_proxy_rate_limit_window', 60);
+
+    if ($window <= 0) {
+        return 0;
+    }
+
+    $ip = searchx_get_client_ip();
+
+    if ('' === $ip) {
+        $ip_identity = 'unknown';
+        $ip_max      = (int) apply_filters('searchx_proxy_rate_limit_unknown_max', 10);
+    } else {
+        $ip_identity = $ip;
+        $ip_max      = (int) apply_filters('searchx_proxy_rate_limit_max', 120);
+    }
+
+    $global_max = (int) apply_filters('searchx_proxy_rate_limit_global_max', 1200);
+
+    $bucket   = (int) floor(time() / $window);
+    $reset_in = max(1, ($bucket + 1) * $window - time());
+
+    $checks = array(
+        array('searchx_pr_' . md5($ip_identity . '|' . $bucket), $ip_max),
+        array('searchx_pr_global_' . $bucket, $global_max),
+    );
+
+    foreach ($checks as $check) {
+        list($key, $max) = $check;
+
+        if ($max <= 0) {
+            continue;
+        }
+
+        if (searchx_proxy_rate_limit_hit($key, $window) > $max) {
+            return (int) $reset_in;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * Forward SDK API requests to SearchX without exposing the private key.
+ *
+ * @param WP_REST_Request $request REST request.
+ * @return WP_REST_Response|WP_Error
+ */
+function searchx_proxy_request($request) {
+    $retry_after = searchx_proxy_rate_limit();
+
+    if ($retry_after > 0) {
+        $rate_limited = new WP_REST_Response(
+            array(
+                'code'    => 'searchx_proxy_rate_limited',
+                'message' => __('SearchX proxy rate limit exceeded.', 'searchx-for-woocommerce'),
+                'data'    => array('status' => 429),
+            ),
+            429
+        );
+        $rate_limited->header('Retry-After', (string) $retry_after);
+
+        return $rate_limited;
+    }
+
+    $config       = searchx_config();
+    $api_key      = trim((string) $config['api_key']);
+    $api_page_url = trim((string) $config['api_page_url']);
+
+    if ('' === $api_key || '' === $api_page_url) {
+        return new WP_Error(
+            'searchx_not_configured',
+            __('SearchX API credentials are not configured.', 'searchx-for-woocommerce'),
+            array('status' => 500)
+        );
+    }
+
+    if (!wp_http_validate_url($api_page_url)) {
+        return new WP_Error(
+            'searchx_invalid_api_url',
+            __('SearchX API URL is invalid.', 'searchx-for-woocommerce'),
+            array('status' => 500)
+        );
+    }
+
+    $api_host      = strtolower((string) wp_parse_url($api_page_url, PHP_URL_HOST));
+    $allowed_hosts = array_map('strtolower', searchx_proxy_allowed_hosts());
+
+    if ('' === $api_host || !in_array($api_host, $allowed_hosts, true)) {
+        return new WP_Error(
+            'searchx_api_host_not_allowed',
+            __('SearchX API host is not allowed.', 'searchx-for-woocommerce'),
+            array('status' => 403)
+        );
+    }
+
+    $path = (string) $request->get_param('searchx_path');
+    $path = ltrim($path, '/');
+
+    // Defense-in-depth: also check the (possibly multiply) URL-decoded form so
+    // payloads like ..%2F or ..%252F can't slip past the literal regex.
+    $decoded_path = $path;
+    for ($decode_pass = 0; $decode_pass < 3; $decode_pass++) {
+        $next = rawurldecode($decoded_path);
+        if ($next === $decoded_path) {
+            break;
+        }
+        $decoded_path = $next;
+    }
+
+    $traversal_pattern = '#(^|/)\.\.(/|$)|^[a-z][a-z0-9+.-]*:|[\r\n]#i';
+
+    if (preg_match($traversal_pattern, $path) || preg_match($traversal_pattern, $decoded_path)) {
+        return new WP_Error(
+            'searchx_invalid_proxy_path',
+            __('SearchX proxy path is invalid.', 'searchx-for-woocommerce'),
+            array('status' => 400)
+        );
+    }
+
+    $allowed = false;
+    foreach (searchx_proxy_allowed_paths() as $pattern) {
+        if (preg_match($pattern, $decoded_path)) {
+            $allowed = true;
+            break;
+        }
+    }
+
+    if (!$allowed) {
+        return new WP_Error(
+            'searchx_proxy_path_not_allowed',
+            __('SearchX proxy path is not in the allowlist.', 'searchx-for-woocommerce'),
+            array('status' => 403)
+        );
+    }
+
+    $upstream_url = trailingslashit($api_page_url) . $path;
+    $query_params = $request->get_query_params();
+    $query_params = array_filter(
+        $query_params,
+        function ($key) {
+            $key = (string) $key;
+            return 'searchx_path' !== $key && 'rest_route' !== $key && (isset($key[0]) ? '_' !== $key[0] : true);
+        },
+        ARRAY_FILTER_USE_KEY
+    );
+
+    if (!empty($query_params)) {
+        $upstream_url = add_query_arg($query_params, $upstream_url);
+    }
+
+    $headers = array(
+        'Accept'            => 'application/json',
+        'Authorization'     => 'Bearer ' . $api_key,
+        'X-SearchX-API-Key' => $api_key,
+    );
+
+    $content_type = $request->get_header('content-type');
+
+    if (!empty($content_type)) {
+        // Only forward content types the SearchX SDK is expected to send. This
+        // keeps the bearer-token-attached upstream call from being used to send
+        // arbitrary content types on behalf of an anonymous caller.
+        $content_type_base    = strtolower(trim((string) strtok($content_type, ';')));
+        $allowed_content_types = apply_filters(
+            'searchx_proxy_allowed_content_types',
+            array('application/json', 'application/x-www-form-urlencoded'),
+            $request
+        );
+
+        if (in_array($content_type_base, $allowed_content_types, true)) {
+            $headers['Content-Type'] = $content_type;
+        }
+    }
+
+    // Forward the SDK session id so analytics events keep session attribution,
+    // and the visitor's user agent so device/browser segmentation reflects the
+    // shopper rather than the WordPress HTTP client. CRLF is stripped from both
+    // so a crafted value can't inject extra upstream request headers.
+    $session_id = trim(preg_replace('/[\r\n]+/', '', (string) $request->get_header('x_session_id')));
+
+    if ('' !== $session_id) {
+        $headers['X-Session-ID'] = $session_id;
+    }
+
+    $forwarded_user_agent = trim(preg_replace('/[\r\n]+/', '', (string) $request->get_header('user_agent')));
+
+    $headers = apply_filters('searchx_proxy_headers', $headers, $request, $config);
+
+    $request_args = array(
+        'method'      => $request->get_method(),
+        'timeout'     => 15,
+        'redirection' => 0,
+        'headers'     => $headers,
+    );
+
+    if ('' !== $forwarded_user_agent) {
+        $request_args['user-agent'] = $forwarded_user_agent;
+    }
+
+    if ('GET' !== $request->get_method()) {
+        $request_args['body'] = $request->get_body();
+    }
+
+    $request_args = apply_filters('searchx_proxy_request_args', $request_args, $request, $config, $upstream_url);
+    $response     = wp_remote_request(esc_url_raw($upstream_url), $request_args);
+
+    if (is_wp_error($response)) {
+        return new WP_Error(
+            'searchx_proxy_request_failed',
+            __('SearchX API request failed.', 'searchx-for-woocommerce'),
+            array('status' => 502)
+        );
+    }
+
+    $body   = wp_remote_retrieve_body($response);
+    $status = wp_remote_retrieve_response_code($response);
+    $data   = null;
+
+    if ('' !== $body) {
+        $data = json_decode($body, true);
+
+        if (JSON_ERROR_NONE !== json_last_error()) {
+            return new WP_Error(
+                'searchx_proxy_invalid_response',
+                __('SearchX API returned an invalid JSON response.', 'searchx-for-woocommerce'),
+                array('status' => 502)
+            );
+        }
+    }
+
+    return new WP_REST_Response($data, $status);
+}
+
+/**
+ * Load SearchX assets on the frontend.
+ */
+function searchx_enqueue_assets() {
+    static $enqueued = false;
+
+    if (is_admin() || $enqueued || !searchx_is_configured()) {
+        return;
+    }
+
+    $config  = searchx_config();
+    $sdk_url = esc_url_raw($config['sdk_url']);
+
+    if ('' === $sdk_url || !wp_http_validate_url($sdk_url)) {
+        return;
+    }
+
+    // On HTTPS sites, refuse to load the SDK over plain HTTP to avoid mixed-content failures.
+    if (is_ssl() && 0 !== strpos($sdk_url, 'https://')) {
+        return;
+    }
+
+    $enqueued    = true;
+    $dependencies = array();
+
+    if (wp_script_is('react', 'registered')) {
+        wp_enqueue_script('react');
+        $dependencies[] = 'react';
+    }
+
+    if (wp_script_is('react-dom', 'registered')) {
+        wp_enqueue_script('react-dom');
+        $dependencies[] = 'react-dom';
+    }
+
+    wp_enqueue_script(
+        'searchx-sdk',
+        $sdk_url,
+        $dependencies,
+        SEARCHX_PLUGIN_VERSION,
+        true
+    );
+
+    wp_register_style(
+        'searchx-integration',
+        false,
+        array(),
+        SEARCHX_PLUGIN_VERSION
+    );
+    wp_enqueue_style('searchx-integration');
+    wp_add_inline_style('searchx-integration', searchx_inline_css());
+
+    wp_add_inline_script('searchx-sdk', searchx_inline_js(), 'after');
+}
+
+/**
+ * Preload assets for normal post/page shortcode usage.
+ */
+function searchx_enqueue_assets_when_needed() {
+    if (searchx_current_request_has_shortcode()) {
+        searchx_enqueue_assets();
+    }
+}
+add_action('wp_enqueue_scripts', 'searchx_enqueue_assets_when_needed');
+
+/**
+ * Layout CSS for shortcode mount containers.
+ *
+ * @return string
+ */
+function searchx_inline_css() {
+    return ".searchx-sdk-root {\n"
+        . "    width: 100% !important;\n"
+        . "    max-width: 100% !important;\n"
+        . "    clear: both;\n"
+        . "    display: block;\n"
+        . "}";
+}
+
+/**
+ * SDK bootstrap and host-page event handling.
+ *
+ * @return string
+ */
+function searchx_inline_js() {
+    $sdk_config = wp_json_encode(searchx_browser_config(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+
+    return implode(
+        "\n",
+        array(
+            '(function () {',
+            '    var searchxConfig = ' . $sdk_config . ';',
+            '    var searchxOrigin = window.location.origin || (window.location.protocol + "//" + window.location.host);',
+            '',
+            '    if (searchxConfig.apiPageURL) {',
+            '        searchxConfig.apiPageURL = new URL(searchxConfig.apiPageURL, searchxOrigin).toString().replace(/\/+$/, "");',
+            '    }',
+            '',
+            '    window.SearchXWordPressConfig = searchxConfig;',
+            '',
+            '    var searchxInitAttempts = 0;',
+            '    var searchxMaxAttempts = 50; // ~5s at 100ms — covers slow-CDN load',
+            '',
+            '    function initSearchX() {',
+            '        if (!window.SearchXSDK || typeof window.SearchXSDK.init !== "function") {',
+            '            if (searchxInitAttempts++ < searchxMaxAttempts) {',
+            '                window.setTimeout(initSearchX, 100);',
+            '            } else {',
+            '                window.dispatchEvent(',
+            '                    new CustomEvent("SearchX:initError", {',
+            '                        detail: { error: new Error("SearchX SDK failed to load") }',
+            '                    })',
+            '                );',
+            '            }',
+            '            return;',
+            '        }',
+            '',
+            '        var initResult = window.SearchXSDK.init(searchxConfig);',
+            '',
+            '        if (initResult && typeof initResult.catch === "function") {',
+            '            initResult.catch(function (error) {',
+            '                window.dispatchEvent(',
+            '                    new CustomEvent("SearchX:initError", {',
+            '                        detail: { error: error }',
+            '                    })',
+            '                );',
+            '            });',
+            '        }',
+            '    }',
+            '',
+            '    if (document.readyState === "loading") {',
+            '        document.addEventListener("DOMContentLoaded", initSearchX);',
+            '    } else {',
+            '        initSearchX();',
+            '    }',
+            '',
+            '    function searchxDispatchFallback(eventName, product, error, response) {',
+            '        window.dispatchEvent(',
+            '            new CustomEvent(eventName, {',
+            '                detail: {',
+            '                    product: product,',
+            '                    error: error || null,',
+            '                    response: response || null',
+            '                }',
+            '            })',
+            '        );',
+            '    }',
+            '',
+            '    function searchxPostWooCommerceAction(url, product, quantity) {',
+            '        return window.fetch(url, {',
+            '            method: "POST",',
+            '            credentials: "same-origin",',
+            '            headers: {',
+            '                "Content-Type": "application/json",',
+            '                "X-WP-Nonce": searchxConfig.woocommerce && searchxConfig.woocommerce.restNonce',
+            '                    ? searchxConfig.woocommerce.restNonce',
+            '                    : ""',
+            '            },',
+            '            body: JSON.stringify({',
+            '                product: product,',
+            '                quantity: quantity || 1',
+            '            })',
+            '        }).then(function (response) {',
+            '            return response.json().catch(function () {',
+            '                return {};',
+            '            }).then(function (data) {',
+            '                if (!response.ok || !data.success) {',
+            '                    var message = data && typeof data.message === "string"',
+            '                        ? data.message',
+            '                        : "SearchX WooCommerce action failed";',
+            '                    var error = new Error(message);',
+            '                    error.response = data;',
+            '                    throw error;',
+            '                }',
+            '',
+            '                return data;',
+            '            });',
+            '        });',
+            '    }',
+            '',
+            '    window.addEventListener("SearchX:addToCart", function (event) {',
+            '        var product = event.detail && event.detail.product;',
+            '        var productId = product && product.unique_id ? String(product.unique_id).trim() : "";',
+            '',
+            '        if (!product) {',
+            '            return;',
+            '        }',
+            '',
+            '        if (!/^[0-9]+$/.test(productId)) {',
+            '            searchxDispatchFallback("SearchX:woocommerceAddToCart", product, new Error("SearchX product.unique_id is not a WooCommerce product ID"));',
+            '            return;',
+            '        }',
+            '',
+            '        var addToCartUrl = new URL(window.location.href);',
+            '        addToCartUrl.searchParams.set("add-to-cart", productId);',
+            '        addToCartUrl.searchParams.set("quantity", "1");',
+            '',
+            '        window.location.href = addToCartUrl.toString();',
+            '    });',
+            '',
+            '    window.addEventListener("SearchX:addToWishlist", function (event) {',
+            '        var product = event.detail && event.detail.product;',
+            '        var wishlistAddUrl = searchxConfig.woocommerce && searchxConfig.woocommerce.wishlistAddUrl;',
+            '',
+            '        if (!product) {',
+            '            return;',
+            '        }',
+            '',
+            '        if (!window.fetch || !wishlistAddUrl) {',
+            '            searchxDispatchFallback("SearchX:woocommerceAddToWishlist", product, new Error("SearchX WooCommerce wishlist route is unavailable"));',
+            '            return;',
+            '        }',
+            '',
+            '        searchxPostWooCommerceAction(wishlistAddUrl, product, 1)',
+            '            .then(function () {',
+            '                if (window.jQuery && window.jQuery(document.body).trigger) {',
+            '                    window.jQuery(document.body).trigger("added_to_wishlist", [product]);',
+            '                }',
+            '            })',
+            '            .catch(function (error) {',
+            '                searchxDispatchFallback("SearchX:woocommerceAddToWishlist", product, error, error.response);',
+            '            });',
+            '    });',
+            '})();',
+        )
+    );
+}
+
+/**
+ * Emit the next available SearchBar root.
+ *
+ * Usage: [searchx_bar]
+ *
+ * @return string
+ */
+function searchx_bar_shortcode() {
+    static $index = 0;
+
+    searchx_enqueue_assets();
+
+    $roots = searchx_bar_roots();
+
+    if (!isset($roots[$index])) {
+        return '<!-- SearchX: no SearchBar root is configured for this shortcode instance. -->';
+    }
+
+    $id = $roots[$index];
+    $index++;
+
+    return '<div id="' . esc_attr($id) . '" class="searchx-sdk-root searchx-sdk-root--bar"></div>';
+}
+add_shortcode('searchx_bar', 'searchx_bar_shortcode');
+
+/**
+ * Emit the next available SearchPage root.
+ *
+ * Usage: [searchx_page]
+ *
+ * @return string
+ */
+function searchx_page_shortcode() {
+    static $index = 0;
+
+    searchx_enqueue_assets();
+
+    $roots = searchx_page_roots();
+
+    if (!isset($roots[$index])) {
+        return '<!-- SearchX: no SearchPage root is configured for this shortcode instance. -->';
+    }
+
+    $id = $roots[$index];
+    $index++;
+
+    return '<div id="' . esc_attr($id) . '" class="searchx-sdk-root searchx-sdk-root--page"></div>';
+}
+add_shortcode('searchx_page', 'searchx_page_shortcode');
+
+/**
+ * Field definitions for WooCommerce > Settings > SearchX.
+ *
+ * @return array
+ */
+function searchx_settings_fields() {
+    return array(
+        array(
+            'title' => __('SearchX for WooCommerce', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Configure your SearchX credentials. Custom widget CSS and translations are managed in the SearchX admin and applied automatically.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_credentials',
+        ),
+        array(
+            'title'    => __('App ID', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_app_id',
+            'type'     => 'text',
+            'desc_tip' => __('Your SearchX application identifier.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'    => __('API Key', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_api_key',
+            'type'     => 'password',
+            'desc_tip' => __('Your private SearchX API key. This is used server-side by the SearchX proxy and is not sent to the browser.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'       => __('API URL', 'searchx-for-woocommerce'),
+            'id'          => 'searchx_api_page_url',
+            'type'        => 'text',
+            'default'     => SEARCHX_DEFAULT_API_PAGE_URL,
+            'placeholder' => SEARCHX_DEFAULT_API_PAGE_URL,
+            'desc_tip'    => __('SearchX API base URL used by the server-side proxy. This must match the environment for the configured API key.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'       => __('Default language', 'searchx-for-woocommerce'),
+            'id'          => 'searchx_default_language',
+            'type'        => 'text',
+            'placeholder' => 'en',
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_credentials',
+        ),
+        array(
+            'title' => __('Layout & behaviour', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'id'    => 'searchx_settings_behaviour',
+        ),
+        array(
+            'title'             => __('Roots per shortcode', 'searchx-for-woocommerce'),
+            'id'                => 'searchx_root_count',
+            'type'              => 'number',
+            'default'           => 3,
+            'desc_tip'          => __('How many search bars / search pages may appear on a single page.', 'searchx-for-woocommerce'),
+            'custom_attributes' => array('min' => 1, 'step' => 1),
+        ),
+        array(
+            'title'    => __('Search page path', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_search_page_url',
+            'type'     => 'text',
+            'default'  => '/searchx',
+            'desc_tip' => __('Path the search bar sends results to.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'   => __('Mobile viewport', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_mobile_viewport',
+            'type'    => 'text',
+            'default' => '900px',
+        ),
+        array(
+            'title'    => __('Default products per page', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_default_products_per_page',
+            'type'     => 'select',
+            'default'  => '24',
+            'desc_tip' => __('Initial number of products shown per page in the search results grid. Shoppers can still change this from the toolbar.', 'searchx-for-woocommerce'),
+            'options'  => array(
+                '12' => '12',
+                '24' => '24',
+                '36' => '36',
+                '48' => '48',
+            ),
+        ),
+        array(
+            'title'   => __('Compact pagination', 'searchx-for-woocommerce'),
+            'desc'    => __('Use compact pagination', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_compact_pagination',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('AI Search', 'searchx-for-woocommerce'),
+            'desc'    => __('Enable AI Search controls', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_ai_search_enabled',
+            'type'    => 'checkbox',
+            'default' => 'no',
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_behaviour',
+        ),
+        array(
+            'title' => __('Search bar popup', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Controls the popup that opens beneath the search bar while the shopper is typing.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_popup',
+        ),
+        array(
+            'title'   => __('Quick Add to Cart', 'searchx-for-woocommerce'),
+            'desc'    => __('Show a quick Add to Cart action next to each product result inside the popup', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_popup_add_to_cart',
+            'type'    => 'checkbox',
+            'default' => 'no',
+        ),
+        array(
+            'title'   => __('Search icon', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the magnifier glyph next to each recent search / top search suggestion', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_popup_search_icon',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_popup',
+        ),
+        array(
+            'title' => __('Product cards', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'id'    => 'searchx_settings_cards',
+        ),
+        array(
+            'title'   => __('Brand', 'searchx-for-woocommerce'),
+            'desc'    => __('Show brand on product cards', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_brand',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Sizes', 'searchx-for-woocommerce'),
+            'desc'    => __('Show sizes on product cards', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_sizes',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Colours', 'searchx-for-woocommerce'),
+            'desc'    => __('Show colour swatches on product cards', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_color',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Description', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the product description on cards', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_description',
+            'type'    => 'checkbox',
+            'default' => 'no',
+        ),
+        array(
+            'title'   => __('Sale price', 'searchx-for-woocommerce'),
+            'desc'    => __('Show sale_price with the original price struck through (opt-in)', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_sale_price',
+            'type'    => 'checkbox',
+            'default' => 'no',
+        ),
+        array(
+            'title'   => __('Add to Cart button', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Add to Cart button on each product card', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_add_to_cart_button',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Wishlist', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Add to Wishlist heart on each product card', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_wishlist_enabled',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_cards',
+        ),
+        array(
+            'title' => __('Filter sidebar', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Which facet panels appear in the filter sidebar on the search results page.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_filters',
+        ),
+        array(
+            'title'   => __('Brand facet', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Brand facet in the filter sidebar', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_brand_facet',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Category facet', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Categories facet in the filter sidebar', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_category_facet',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Price range filter', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the price range filter (slider + min/max inputs)', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_price_range_filter',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('On Sale filter', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the On Sale toggle (requires sale_price on indexed products)', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_on_sale_facet',
+            'type'    => 'checkbox',
+            'default' => 'no',
+        ),
+        array(
+            'title'   => __('Size filter', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Size facet in the filter sidebar', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_size_filter',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Colour filter', 'searchx-for-woocommerce'),
+            'desc'    => __('Show the Colour facet in the filter sidebar', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_show_color_filter',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_filters',
+        ),
+        array(
+            'title' => __('Labels & suggestions', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Leave any field blank to use the SDK default.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_labels',
+        ),
+        array(
+            'title'       => __('Search placeholder text', 'searchx-for-woocommerce'),
+            'id'          => 'searchx_default_placeholder',
+            'type'        => 'text',
+            'placeholder' => 'Search for products...',
+            'desc_tip'    => __('Text shown inside the empty search input.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'       => __('Cart button text', 'searchx-for-woocommerce'),
+            'id'          => 'searchx_cart_button_text',
+            'type'        => 'text',
+            'placeholder' => 'Buy Now',
+            'desc_tip'    => __('Label for the add-to-cart button on each product card.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'       => __('Wishlist button text', 'searchx-for-woocommerce'),
+            'id'          => 'searchx_wishlist_button_text',
+            'type'        => 'text',
+            'placeholder' => 'Save for later',
+            'desc_tip'    => __('Label for the wishlist button on each product card.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_labels',
+        ),
+    );
+}
+
+/**
+ * Register the SearchX settings tab.
+ *
+ * @param array $tabs WooCommerce settings tabs.
+ * @return array
+ */
+function searchx_add_settings_tab($tabs) {
+    $tabs['searchx'] = __('SearchX', 'searchx-for-woocommerce');
+
+    return $tabs;
+}
+add_filter('woocommerce_settings_tabs_array', 'searchx_add_settings_tab', 51);
+
+/**
+ * Render the SearchX tab content.
+ */
+function searchx_settings_tab_content() {
+    woocommerce_admin_fields(searchx_settings_fields());
+}
+add_action('woocommerce_settings_tabs_searchx', 'searchx_settings_tab_content');
+
+/**
+ * Persist the SearchX tab fields.
+ */
+function searchx_update_settings() {
+    woocommerce_update_options(searchx_settings_fields());
+}
+add_action('woocommerce_update_options_searchx', 'searchx_update_settings');
+
+/**
+ * Normalize URL settings at save time so typos surface in the admin and
+ * dangerous protocols are stripped before they reach runtime.
+ *
+ * @param string $value Sanitized value WooCommerce is about to store.
+ * @return string
+ */
+function searchx_sanitize_url_setting($value) {
+    if (!is_string($value)) {
+        return '';
+    }
+
+    $value = trim($value);
+
+    if ('' === $value) {
+        return '';
+    }
+
+    return esc_url_raw($value);
+}
+add_filter('woocommerce_admin_settings_sanitize_option_searchx_api_page_url', 'searchx_sanitize_url_setting');
+
+/**
+ * Add a Settings link to the plugin row.
+ *
+ * @param array $links Plugin action links.
+ * @return array
+ */
+function searchx_plugin_action_links($links) {
+    $url  = admin_url('admin.php?page=wc-settings&tab=searchx');
+    $link = '<a href="' . esc_url($url) . '">' . esc_html__('Settings', 'searchx-for-woocommerce') . '</a>';
+    array_unshift($links, $link);
+
+    return $links;
+}
+add_filter('plugin_action_links_' . plugin_basename(__FILE__), 'searchx_plugin_action_links');
