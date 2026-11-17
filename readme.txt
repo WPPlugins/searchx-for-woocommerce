@@ -4,7 +4,7 @@ Tags: woocommerce, search, live search, product search, analytics
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.6.2
+Stable tag: 2.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -38,7 +38,7 @@ SearchX replaces the default WooCommerce search with AI-powered instant search: 
 * Product pinning & showcase (bestsellers, seasonal) and suggested links
 * Synonym groups with visual editor + CSV import, stop words, searchable-attribute priorities
 * **Real-time analytics dashboard**: searches, CTR, zero-result queries, top terms & products, conversion funnel, device & location breakdown, session journeys
-* **Sales from search** — paid orders and revenue that came from search, next to your store's total (connect your orders with a small ready-made snippet — see the FAQ)
+* **Sales from search** — paid orders and revenue that came from search, next to your store's total. Turn on **Send orders to SearchX** in the plugin settings — no code to paste
 * **Catalog sync via XML feed** (Google Merchant Center, Facebook, Skroutz formats) — automatic re-import hourly or daily, zero-downtime reindexing, detailed import reports
 * **Plans by catalog size** — up to 20,000, 50,000 or 100,000 products, and Enterprise above that
 * 50+ languages with RTL support and custom translations — English & Greek included
@@ -52,7 +52,8 @@ SearchX replaces the default WooCommerce search with AI-powered instant search: 
 * **Performance caching**: keep a local copy of the SDK (verified against the CDN's SHA-256 manifest, with CDN fallback) and cache the search settings with a maximum age, background refresh and one-click clearing. Authentication, search results and CSS are never cached by the plugin
 * Load SearchX on every page (default, for header and template placements) or only where a SearchX shortcode renders
 * Uses the React bundled with WordPress core when available
-* HPOS and Cart/Checkout blocks compatible; the plugin never reads or writes orders
+* **Cookie consent**: optionally wait for the shopper's consent before setting SearchX cookies — automatic with the WP Consent API, or one line of JavaScript from any cookie banner
+* HPOS and Cart/Checkout blocks compatible; the plugin reads orders only when you turn on **Send orders to SearchX**
 * Inert until configured: nothing loads on your storefront until you save your credentials
 * Setup in about 5 minutes — no core or theme files are modified, clean install and clean uninstall (removes all its options)
 
@@ -73,7 +74,7 @@ A SearchX account is required — 14-day free trial, no credit card required. Pl
 
 Optional **SEO & AI Visibility** add-on — €19.90/month: helps more shoppers find your products on Google and in AI assistants, and includes a monthly deep SEO scan. Details on the [pricing page](https://searchxengine.ai/en/pricing).
 
-Synonyms, merchandising, custom filters, top searches, suggested links, custom widget CSS, custom translations and analytics are managed in the SearchX admin — the plugin's settings tab controls credentials, request mode, caching and widget behaviour/appearance.
+Synonyms, merchandising, custom filters, top searches, suggested links, custom widget CSS, custom translations and analytics are managed in the SearchX admin — the plugin's settings tab controls credentials, request mode, orders, cookie consent, caching and widget behaviour/appearance.
 
 The optional AI features (**AI semantic matching**, **Ask AI**) are in **beta**. SearchX adds no extra charge for them, but they require your own OpenAI API key — OpenAI usage is billed to you by OpenAI. Standard search works fully without them.
 
@@ -98,9 +99,9 @@ This plugin connects to the SearchX service. It is inert until you enter your Se
 * **SearchX CDN** (`sdk.searchxengine.ai`): provides the SDK JavaScript bundle that renders the search UI, and its SHA-256 artifact manifest. When SDK caching is enabled (the default), the plugin verifies the downloaded bundle against that manifest before serving a copy from its own cache directory, and checks the CDN periodically for updates; the CDN remains the fallback.
 * **OpenAI** (optional, beta AI features only): if you enable AI features with your own OpenAI API key, the queries used by those features are processed by OpenAI under your agreement with OpenAI.
 
-The widget sets two first-party cookies on your store's domain: `_sx_sid_<app id>` (the anonymous search session, 30 minutes, renewed with activity) and `_sx_last_sid_<app id>` (the last session with search activity, kept for 7 days so orders can be attributed to search). It also keeps the shopper's last five searches, cached widget translations and the address of your custom widget CSS in localStorage. Search works without the cookies: call `SearchXSDK.setCookieConsent(false)` from your consent tool and the session stays in memory and both cookies are deleted. The plugin itself does not cache credentials or authentication responses. Depending on your jurisdiction and consent tooling you may need to disclose these in your privacy/cookie policy.
+* **Orders** (optional, off by default): when you turn on **Send orders to SearchX**, your server sends each paid order to the SearchX API with your private API key, and again if it is cancelled or refunded: order number, status, currency, total, order date, line items (product ID, SKU, name, quantity, price) and the anonymous session identifier. No customer names, emails, addresses or phone numbers.
 
-The optional **Sales from search** snippet is not part of this plugin. If you add it, it sends each order's ID, status, currency, total, line items (product ID, SKU, name, quantity, price) and the anonymous session identifier to the SearchX API — no customer names, emails or addresses.
+The widget sets two first-party cookies on your store's domain: `_sx_sid_<app id>` (the anonymous search session, 30 minutes, renewed with activity) and `_sx_last_sid_<app id>` (the last session with search activity, kept for 7 days so orders can be attributed to search). It also keeps the shopper's last five searches, cached widget translations and the address of your custom widget CSS in localStorage. Search works without the cookies: turn on **Wait for the shopper's consent** and no SearchX cookie is set until the shopper allows statistics cookies (through the WP Consent API, or your banner calling `window.searchxSetCookieConsent(true)`); until then the session stays in memory. The plugin itself does not cache credentials or authentication responses. Depending on your jurisdiction and consent tooling you may need to disclose these in your privacy/cookie policy.
 
 == Installation ==
 
@@ -110,9 +111,7 @@ The optional **Sales from search** snippet is not part of this plugin. If you ad
 
 Sign up at [admin.searchxengine.ai](https://admin.searchxengine.ai) and create your application. Connect your **product XML feed** (Google Merchant Center, Facebook or Skroutz format) and choose the import schedule (hourly or daily) — this is how your products get into SearchX; the plugin does not read your WooCommerce database. Make sure the feed's product IDs are your WooCommerce product IDs so add-to-cart works. Then copy the **App ID** and **API Key** from the application page.
 
-For the recommended direct mode, also create a **public browser key**: on the application's **API Keys** tab click **New key**, choose the **Public browser search** scope and confirm with the code SearchX emails you. Public browser keys only work from the website address set on your application.
-
-![Creating a public browser key](https://ps.w.org/searchx-for-woocommerce/assets/screenshot-14.png)
+For the recommended direct mode, also create a **public browser key**: on the application's **API Keys** tab click **New key**, choose the **Public browser search** scope and confirm with the code SearchX emails you. Public browser keys only work from the website address set on your application (see screenshot 14).
 
 = 2. Install and activate the plugin =
 
@@ -120,13 +119,15 @@ Go to **Plugins → Add New**, search for `searchx`, install **SearchX for WooCo
 
 = 3. Connect your credentials =
 
-Go to **WooCommerce → Settings → SearchX**, paste your App ID and API Key, and click **Save changes**. Under **Search requests**, choose **Direct to SearchX** and paste your public browser key — the setup we recommend. *Through WordPress* is the plugin's current default and keeps all search traffic behind a proxy on your site. Keep the default API URL unless SearchX support tells you to change it. Custom widget CSS and translations are configured per application in the SearchX admin (SDK settings) and are applied automatically.
+Go to **WooCommerce → Settings → SearchX**, paste your App ID and API Key, and click **Save changes**. Under **Search requests**, choose **Direct to SearchX** and paste your public browser key — the setup we recommend. *Through WordPress* is the plugin's current default and keeps all search traffic behind a proxy on your site. The plugin refuses Direct to SearchX until a public browser key is saved, so your storefront is never left without search. Keep the default API URL unless SearchX support tells you to change it. Custom widget CSS and translations are configured per application in the SearchX admin (SDK settings) and are applied automatically.
 
 ![The SearchX settings tab](https://ps.w.org/searchx-for-woocommerce/assets/screenshot-6.png)
 
 Caching is on by default: settings you change in the SearchX admin reach your store within a few minutes, or straight away if you click **Clear SearchX cache**.
 
-Prefer keeping credentials out of the database? Define `SEARCHX_APP_ID` and `SEARCHX_API_KEY` in `wp-config.php` — saved settings take precedence, constants are the fallback.
+Optional, in the same tab under **Sales from search & cookies**: turn on **Send orders to SearchX** to feed the Sales from search card, and **Wait for the shopper's consent** if your store asks shoppers for cookie consent.
+
+Prefer keeping credentials out of the database? Define `SEARCHX_APP_ID`, `SEARCHX_API_KEY` and `SEARCHX_PUBLIC_KEY` in `wp-config.php` — saved settings take precedence, constants are the fallback. `SEARCHX_SEND_ORDERS` and `SEARCHX_WAIT_FOR_COOKIE_CONSENT` (true or false) override their settings.
 
 = 4. Add the search bar =
 
@@ -176,15 +177,19 @@ Open **WooCommerce → Settings → SearchX** and use **Clear SearchX cache**. T
 
 = Can I add my own filters? =
 
-Yes. SearchX picks up the extra attributes in your XML feed on import (custom tags, `g:product_detail`, `custom_label_0`–`custom_label_4` and more). Enable the ones you want in the SearchX admin under **Settings → Feed attributes**, give them your own labels per language, and choose their order.
+Yes. SearchX picks up the extra attributes in your XML feed on import (custom tags, `g:product_detail`, `custom_label_0`–`custom_label_4` and more). Enable the ones you want in the SearchX admin under **Settings → Feed** (Feed attributes), give them your own labels per language, and choose their order.
 
 = Can I show one result per product instead of every size or colour? =
 
-Yes. If your feed lists each variant as its own item (Google and Facebook feeds do), turn on **Group product variants** in the SearchX admin (Product visibility) to show one result per product page.
+Yes. If your feed lists each variant as its own item (Google and Facebook feeds do), turn on **Group product variants** in the SearchX admin (**Settings → Content**, Product Visibility) to show one result per product page.
 
 = Can I see the sales that came from search? =
 
-Yes. The **Sales from search** card in the SearchX dashboard shows paid orders and revenue from search next to your store's total. To feed it, add SearchX's ready-made WooCommerce snippet to your theme's `functions.php` or a small custom plugin: it saves the shopper's search session on the order at checkout and posts the order to SearchX once it is paid. Contact SearchX support for the snippet — it is not part of this plugin.
+Yes. The **Sales from search** card in the SearchX dashboard shows paid orders and revenue from search next to your store's total. Turn on **Send orders to SearchX** under WooCommerce → Settings → SearchX (it needs your private API key). The plugin saves the shopper's search session on the order at checkout, classic or block, and sends the order from your server in the background once it is paid: Processing or Completed, and cash on delivery only once Completed. Cancelled and refunded orders are sent again so they drop out. If you pasted SearchX's Sales from search code into your theme before, remove it: while it is there the plugin leaves orders to it, so nothing is sent twice.
+
+= Does SearchX need cookie consent? =
+
+SearchX's session cookies count as statistics cookies in many jurisdictions. Turn on **Wait for the shopper's consent** and no SearchX cookie is set until the shopper allows statistics cookies. With the WP Consent API plugin and a compatible cookie banner this happens automatically; with any other banner, call `window.searchxSetCookieConsent(true)` when the shopper agrees (and `false` if they withdraw). Search works either way; without consent an order simply counts in the total only.
 
 = Does it work with my theme? =
 
@@ -226,6 +231,12 @@ See the "External services" section above. Search queries and anonymous analytic
 
 == Changelog ==
 
+= 2.7.0 =
+* New: Send orders to SearchX. Paid orders feed the Sales from search card with no code to paste. Off by default; orders are sent from your server in the background with your private API key, and no customer details are sent.
+* New: Wait for the shopper's consent before setting SearchX cookies. Follows the WP Consent API (statistics), or `window.searchxSetCookieConsent(true)` from any cookie banner.
+* Direct to SearchX is now the recommended mode in the settings, with the steps to create a public browser key. Saving Direct without a public browser key is refused, so the storefront is never left without search. Saved settings are not changed by the update.
+* If SearchX's hand-pasted Sales from search code is still installed, the plugin leaves orders to it and asks you to remove it, so no order is sent twice.
+
 = 2.6.2 =
 * Proxy mode now forwards each shopper's IP to SearchX, so shoppers are rate-limited individually instead of the whole store sharing one limit.
 * Preconnect to the configured API origin on pages loading SearchX in direct mode. Proxy mode is unchanged.
@@ -259,6 +270,9 @@ See the "External services" section above. Search queries and anonymous analytic
 * HPOS and Cart/Checkout blocks compatibility declarations.
 
 == Upgrade Notice ==
+
+= 2.7.0 =
+Built-in Sales from search (send paid orders with one setting, off by default) and cookie consent support. Direct mode is now the recommended setting; your current settings are not changed.
 
 = 2.6.2 =
 Recommended for all stores: local caching of the SDK and search settings, a direct mode with a restricted public browser key (recommended), and per-shopper rate limits in proxy mode.

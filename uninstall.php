@@ -2,6 +2,8 @@
 /**
  * SearchX for WooCommerce — uninstall cleanup.
  * Removes every option the plugin stores. No custom tables are created.
+ * The SearchX session id saved on orders (_searchx_session_id) is part of
+ * each order's record and is kept.
  */
 
 if (!defined('WP_UNINSTALL_PLUGIN')) {
@@ -27,6 +29,9 @@ $searchx_options = array(
     'searchx_compact_pagination',
     'searchx_ai_search_enabled',
     'searchx_load_on_all_pages',
+    // Sales from search & cookies
+    'searchx_send_orders',
+    'searchx_wait_for_cookie_consent',
     // Runtime cache configuration and metadata.
     'searchx_settings_cache_enabled',
     'searchx_settings_cache_duration',
@@ -85,6 +90,11 @@ delete_option('searchx_settings_cache_keys');
 
 wp_clear_scheduled_hook('searchx_refresh_sdk_cache_event');
 wp_clear_scheduled_hook('searchx_refresh_settings_cache_event');
+
+// Order posts still waiting in Action Scheduler.
+if (function_exists('as_unschedule_all_actions')) {
+    as_unschedule_all_actions('searchx_send_order');
+}
 
 // Remove both the current plugin-owned cache and the uploads cache used by
 // older plugin versions. Temporary files are included so interrupted writes

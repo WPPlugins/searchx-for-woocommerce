@@ -3,7 +3,7 @@
 Plugin Name: SearchX for WooCommerce
 Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
 Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
-Version: 2.6.2
+Version: 2.7.0
 Author: SearchX
 Author URI: https://searchxengine.ai
 License: GPLv2 or later
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SEARCHX_PLUGIN_VERSION', '2.6.2');
+define('SEARCHX_PLUGIN_VERSION', '2.7.0');
 define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
 define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
 define('SEARCHX_SDK_ARTIFACTS_URL', 'https://sdk.searchxengine.ai/sdk-artifacts.json');
@@ -317,8 +317,10 @@ function searchx_maybe_schedule_sdk_refresh() {
 add_action('searchx_refresh_sdk_cache_event', 'searchx_refresh_sdk_cache');
 
 // SearchX renders shortcodes, proxies API calls, and uses standard
-// WooCommerce/YITH APIs for shopper actions. It never reads or writes orders,
-// so it is safe with HPOS and the Cart/Checkout block experiences.
+// WooCommerce/YITH APIs for shopper actions. Orders are touched only when
+// "Send orders to SearchX" is on, and then only through the WC_Order CRUD
+// API (order meta, read-only order data), so it is safe with HPOS and the
+// Cart/Checkout block experiences.
 add_action('before_woocommerce_init', 'searchx_declare_wc_compatibility');
 function searchx_declare_wc_compatibility() {
     if (class_exists('\Automattic\WooCommerce\Utilities\FeaturesUtil')) {
@@ -449,6 +451,51 @@ function searchx_resolve_bool($option_name, $default) {
 }
 
 /**
+ * Resolve an on/off setting that can also be fixed in wp-config.php.
+ *
+ * A defined SEARCHX_* constant wins over the saved setting, so a value set in
+ * wp-config.php cannot be switched off from the admin by accident. The
+ * settings tab shows the field as locked when that happens.
+ *
+ * @param string $option_name   Option key saved by the settings tab.
+ * @param string $constant_name SEARCHX_* constant name.
+ * @param bool   $default       Value used when neither exists.
+ * @return bool
+ */
+function searchx_resolve_flag($option_name, $constant_name, $default) {
+    if (defined($constant_name)) {
+        $constant_value = constant($constant_name);
+
+        if (is_string($constant_value)) {
+            return in_array(strtolower(trim($constant_value)), array('yes', 'true', '1', 'on'), true);
+        }
+
+        return (bool) $constant_value;
+    }
+
+    return searchx_resolve_bool($option_name, $default);
+}
+
+/**
+ * Whether paid orders are sent to SearchX for the Sales from search card.
+ *
+ * @return bool
+ */
+function searchx_send_orders_enabled() {
+    return searchx_resolve_flag('searchx_send_orders', 'SEARCHX_SEND_ORDERS', false);
+}
+
+/**
+ * Whether the widget must wait for the shopper's consent before it sets the
+ * SearchX session cookies.
+ *
+ * @return bool
+ */
+function searchx_wait_for_cookie_consent() {
+    return searchx_resolve_flag('searchx_wait_for_cookie_consent', 'SEARCHX_WAIT_FOR_COOKIE_CONSENT', false);
+}
+
+/**
  * Resolved SearchX configuration (credentials, URLs, SDK settings).
  *
  * @return array
@@ -552,6 +599,13 @@ function searchx_browser_config() {
 
     if (!empty($config['default_language'])) {
         $sdk_config['defaultLanguage'] = $config['default_language'];
+    }
+
+    // Start without the session cookies. The bootstrap switches them on once
+    // the shopper allows statistics cookies (WP Consent API, or the store's
+    // banner calling window.searchxSetCookieConsent(true)).
+    if (searchx_wait_for_cookie_consent()) {
+        $sdk_config['cookieConsent'] = false;
     }
 
     return apply_filters('searchx_browser_config', $sdk_config, $config);
@@ -1424,6 +1478,39 @@ function searchx_inline_js() {
             '',
             '    window.SearchXWordPressConfig = searchxConfig;',
             '',
+            '    // Cookie consent. The store\'s banner can call this at any time, even',
+            '    // before the SDK has loaded; the choice is applied when it does.',
+            '    var searchxWaitForConsent = searchxConfig.cookieConsent === false;',
+            '',
+            '    window.searchxSetCookieConsent = function (allowed) {',
+            '        window.searchxCookieConsent = !!allowed;',
+            '        if (window.SearchXSDK && typeof window.SearchXSDK.setCookieConsent === "function") {',
+            '            window.SearchXSDK.setCookieConsent(!!allowed);',
+            '        }',
+            '    };',
+            '',
+            '    function searchxWpStatisticsConsent() {',
+            '        return typeof window.wp_has_consent === "function"',
+            '            ? !!window.wp_has_consent("statistics")',
+            '            : null;',
+            '    }',
+            '',
+            '    if (searchxWaitForConsent) {',
+            '        // WP Consent API: follow the statistics category.',
+            '        document.addEventListener("wp_listen_for_consent_change", function (event) {',
+            '            var changed = event && event.detail;',
+            '            if (changed && Object.prototype.hasOwnProperty.call(changed, "statistics")) {',
+            '                window.searchxSetCookieConsent(changed.statistics === "allow");',
+            '            }',
+            '        });',
+            '        document.addEventListener("wp_consent_type_defined", function () {',
+            '            var allowed = searchxWpStatisticsConsent();',
+            '            if (allowed !== null) {',
+            '                window.searchxSetCookieConsent(allowed);',
+            '            }',
+            '        });',
+            '    }',
+            '',
             '    var searchxInitAttempts = 0;',
             '    var searchxMaxAttempts = 50; // ~5s at 100ms — covers slow-CDN load',
             '',
@@ -1439,6 +1526,14 @@ function searchx_inline_js() {
             '                );',
             '            }',
             '            return;',
+            '        }',
+            '',
+            '        if (searchxWaitForConsent) {',
+            '            if (typeof window.searchxCookieConsent === "boolean") {',
+            '                searchxConfig.cookieConsent = window.searchxCookieConsent;',
+            '            } else if (searchxWpStatisticsConsent() !== null) {',
+            '                searchxConfig.cookieConsent = searchxWpStatisticsConsent();',
+            '            }',
             '        }',
             '',
             '        var initResult = window.SearchXSDK.init(searchxConfig);',
@@ -1625,7 +1720,7 @@ function searchx_settings_fields() {
             'title'    => __('API Key', 'searchx-for-woocommerce'),
             'id'       => 'searchx_api_key',
             'type'     => 'password',
-            'desc_tip' => __('Your private SearchX API key. This is used server-side by the SearchX proxy and is not sent to the browser.', 'searchx-for-woocommerce'),
+            'desc_tip' => __('Your private SearchX API key. It stays on this server: Through WordPress mode uses it for searches, and Send orders to SearchX uses it to send orders. It is never sent to the browser.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'    => __('Search requests', 'searchx-for-woocommerce'),
@@ -1633,16 +1728,16 @@ function searchx_settings_fields() {
             'type'     => 'select',
             'default'  => 'proxy',
             'options'  => array(
-                'proxy'  => __('Through WordPress (recommended)', 'searchx-for-woocommerce'),
-                'direct' => __('Direct to SearchX', 'searchx-for-woocommerce'),
+                'direct' => __('Direct to SearchX (recommended)', 'searchx-for-woocommerce'),
+                'proxy'  => __('Through WordPress', 'searchx-for-woocommerce'),
             ),
-            'desc_tip' => __('Proxy mode keeps the private API key on the server. Direct mode removes the WordPress hop and requires a SearchX public browser key restricted to this application website origin.', 'searchx-for-woocommerce'),
+            'desc'     => __('Direct to SearchX sends searches straight from the shopper\'s browser to SearchX with a public browser key, so they put no load on WordPress. It needs the Public browser key below. Through WordPress sends each search through this site, which adds your private API key on the server.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'    => __('Public browser key', 'searchx-for-woocommerce'),
             'id'       => 'searchx_public_key',
             'type'     => 'password',
-            'desc_tip' => __('Used only when Direct to SearchX is selected. Create a public_search key for this application in SearchX API Keys; never paste the private server key here.', 'searchx-for-woocommerce'),
+            'desc'     => __('Needed for Direct to SearchX. In the SearchX admin, open your application, go to API Keys, click New key, choose Public browser search and confirm with the code SearchX emails you. This key can only search, and only from the website address set on your application. Never paste the private API key here.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'       => __('API URL', 'searchx-for-woocommerce'),
@@ -1661,6 +1756,43 @@ function searchx_settings_fields() {
         array(
             'type' => 'sectionend',
             'id'   => 'searchx_settings_credentials',
+        ),
+        array(
+            'title' => __('Sales from search & cookies', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Sales from search shows, on the store\'s Analytics tab in SearchX, how many orders and how much revenue came from shoppers who used search.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_orders',
+        ),
+        searchx_locked_flag_field(
+            array(
+                'title'   => __('Send orders to SearchX', 'searchx-for-woocommerce'),
+                'desc'    => __('Send paid orders to SearchX for Sales from search. Off by default.', 'searchx-for-woocommerce'),
+                'desc_tip' => __('Sent from this server with your private API key when an order is paid (Processing or Completed; cash on delivery only once Completed), and again if it is cancelled or refunded: order number, status, currency, total, order date and each product\'s ID, SKU, name, quantity and price. No customer details. Needs the private API key above.', 'searchx-for-woocommerce'),
+                'id'      => 'searchx_send_orders',
+                'type'    => 'checkbox',
+                'default' => 'no',
+            ),
+            'SEARCHX_SEND_ORDERS'
+        ),
+        searchx_locked_flag_field(
+            array(
+                'title'   => __('Cookie consent', 'searchx-for-woocommerce'),
+                'desc'    => __('Wait for the shopper\'s consent before setting SearchX cookies', 'searchx-for-woocommerce'),
+                'desc_tip' => __('Search works either way. Without consent, searches are not linked to the order, so the order counts in the total only.', 'searchx-for-woocommerce'),
+                'id'      => 'searchx_wait_for_cookie_consent',
+                'type'    => 'checkbox',
+                'default' => 'no',
+            ),
+            'SEARCHX_WAIT_FOR_COOKIE_CONSENT'
+        ),
+        array(
+            'type'      => 'searchx_consent_help',
+            'id'        => 'searchx_consent_help',
+            'is_option' => false,
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_orders',
         ),
         array(
             'title' => __('Layout & behaviour', 'searchx-for-woocommerce'),
@@ -1941,6 +2073,45 @@ function searchx_settings_fields() {
 }
 
 /**
+ * Show an on/off field as locked when wp-config.php already decides it.
+ *
+ * @param array  $field         WooCommerce settings field.
+ * @param string $constant_name SEARCHX_* constant that overrides the field.
+ * @return array
+ */
+function searchx_locked_flag_field($field, $constant_name) {
+    if (!defined($constant_name)) {
+        return $field;
+    }
+
+    $field['value'] = searchx_resolve_flag($field['id'], $constant_name, false) ? 'yes' : 'no';
+    $field['disabled'] = true;
+    $field['custom_attributes'] = array('disabled' => 'disabled');
+    $field['desc'] .= ' ' . sprintf(
+        /* translators: %s: name of a wp-config.php constant. */
+        __('(Set by %s in wp-config.php.)', 'searchx-for-woocommerce'),
+        $constant_name
+    );
+
+    return $field;
+}
+
+/**
+ * Help row under the cookie consent setting: what the store's banner calls.
+ *
+ * @param array $field WooCommerce settings field.
+ */
+function searchx_render_consent_help($field) {
+    echo '<tr valign="top"><th scope="row" class="titledesc"></th><td class="forminp">';
+    echo '<p class="description">';
+    echo esc_html__('With the WP Consent API plugin and a cookie banner that supports it, SearchX follows the shopper\'s choice for statistics cookies on its own. With any other banner, call this from the banner when the shopper allows statistics cookies, and with false when they withdraw consent:', 'searchx-for-woocommerce');
+    echo '</p>';
+    echo '<p><code>window.searchxSetCookieConsent(true);</code></p>';
+    echo '</td></tr>';
+}
+add_action('woocommerce_admin_field_searchx_consent_help', 'searchx_render_consent_help');
+
+/**
  * Register the SearchX settings tab.
  *
  * @param array $tabs WooCommerce settings tabs.
@@ -2040,6 +2211,29 @@ add_action('admin_notices', 'searchx_cache_cleared_notice');
  */
 function searchx_update_settings() {
     woocommerce_update_options(searchx_settings_fields());
+
+    $config = searchx_config();
+
+    // Direct mode with no public browser key would leave the storefront with
+    // no search and no explanation. Refuse it: the only other mode is
+    // Through WordPress, which is also what an earlier save had.
+    if ('direct' === $config['request_mode'] && '' === trim((string) $config['public_api_key'])) {
+        update_option('searchx_search_request_mode', 'proxy');
+
+        if (class_exists('WC_Admin_Settings')) {
+            WC_Admin_Settings::add_error(__('Direct to SearchX needs a public browser key. Add one under Public browser key and save again. Until then, searches keep going Through WordPress.', 'searchx-for-woocommerce'));
+        }
+    }
+
+    // Orders are sent with the private key, so the setting means nothing
+    // without one.
+    if (!defined('SEARCHX_SEND_ORDERS') && searchx_send_orders_enabled() && '' === trim((string) $config['api_key'])) {
+        update_option('searchx_send_orders', 'no');
+
+        if (class_exists('WC_Admin_Settings')) {
+            WC_Admin_Settings::add_error(__('Send orders to SearchX needs your private API key. Add it under API Key and turn the setting on again.', 'searchx-for-woocommerce'));
+        }
+    }
 }
 add_action('woocommerce_update_options_searchx', 'searchx_update_settings');
 
@@ -2079,3 +2273,388 @@ function searchx_plugin_action_links($links) {
     return $links;
 }
 add_filter('plugin_action_links_' . plugin_basename(__FILE__), 'searchx_plugin_action_links');
+
+/*
+ * Sales from search: paid orders, sent from this server.
+ *
+ * Off by default ("Send orders to SearchX"). Works in two steps, like the
+ * hook in the SearchX Sales from search guide, and shares its order meta key:
+ *
+ * 1. At checkout, on the shopper's own request, the session id from the
+ *    widget's cookie is saved on the order. Payment gateways often confirm
+ *    payment from their own server, where the shopper's cookies never arrive.
+ * 2. When the order is paid, cancelled or refunded, the order is posted to
+ *    SearchX with that saved id, from Action Scheduler so the request that
+ *    changed the status never waits for SearchX.
+ */
+
+define('SEARCHX_ORDER_SESSION_META', '_searchx_session_id');
+define('SEARCHX_ORDER_ACTION', 'searchx_send_order');
+define('SEARCHX_ORDER_MAX_ATTEMPTS', 3);
+
+/**
+ * Whether the hand-pasted hook from the Sales from search guide is loaded.
+ * It defines searchx_cookie_session_id(). While it is there the plugin sends
+ * nothing itself, so no order is posted twice.
+ *
+ * @return bool
+ */
+function searchx_orders_snippet_loaded() {
+    return function_exists('searchx_cookie_session_id');
+}
+
+/**
+ * Whether this plugin should send orders right now.
+ *
+ * @return bool
+ */
+function searchx_orders_active() {
+    if (!searchx_send_orders_enabled() || searchx_orders_snippet_loaded()) {
+        return false;
+    }
+
+    $config = searchx_config();
+
+    return '' !== trim((string) $config['app_id']) && '' !== trim((string) $config['api_key']);
+}
+
+/**
+ * The shopper's SearchX session id, from the widget's cookies: the last
+ * session with search activity (7 days) first, then the live session.
+ *
+ * @return string
+ */
+function searchx_orders_cookie_session_id() {
+    $config = searchx_config();
+    // The SDK writes the app id into the cookie name with anything outside
+    // A-Z, a-z, 0-9, _ and - replaced by _.
+    $app_id = preg_replace('/[^A-Za-z0-9_-]/', '_', trim((string) $config['app_id']));
+
+    if ('' === $app_id) {
+        return '';
+    }
+
+    foreach (array('_sx_last_sid_', '_sx_sid_') as $prefix) {
+        $name = $prefix . $app_id;
+
+        if (!empty($_COOKIE[$name])) {
+            return substr(sanitize_text_field(wp_unslash($_COOKIE[$name])), 0, 255);
+        }
+    }
+
+    return '';
+}
+
+/**
+ * Step 1: save the session id on the order at checkout.
+ *
+ * @param WC_Order $order Order being created.
+ * @return bool Whether a session id was added.
+ */
+function searchx_orders_remember_session($order) {
+    if (!($order instanceof WC_Order) || !searchx_orders_active()) {
+        return false;
+    }
+
+    if ('' !== (string) $order->get_meta(SEARCHX_ORDER_SESSION_META)) {
+        return false;
+    }
+
+    $session_id = searchx_orders_cookie_session_id();
+
+    if ('' === $session_id) {
+        return false;
+    }
+
+    $order->update_meta_data(SEARCHX_ORDER_SESSION_META, $session_id);
+
+    return true;
+}
+// Classic checkout. WooCommerce saves the order right after this hook.
+add_action('woocommerce_checkout_create_order', 'searchx_orders_remember_session');
+
+/**
+ * Step 1 for the block checkout, which has already saved the order.
+ *
+ * @param WC_Order $order Order being placed.
+ */
+function searchx_orders_remember_session_block_checkout($order) {
+    if (searchx_orders_remember_session($order)) {
+        $order->save_meta_data();
+    }
+}
+add_action('woocommerce_store_api_checkout_update_order_meta', 'searchx_orders_remember_session_block_checkout');
+
+/**
+ * Whether an order is still in the state a queued post reports. A post that
+ * runs late must not report an order as paid after it was cancelled.
+ *
+ * @param WC_Order $order  Order.
+ * @param string   $status paid, cancelled or refunded.
+ * @return bool
+ */
+function searchx_orders_status_is_current($order, $status) {
+    if ('cancelled' === $status) {
+        return $order->has_status('cancelled');
+    }
+
+    if ('refunded' === $status) {
+        return $order->has_status('refunded');
+    }
+
+    if (!$order->is_paid()) {
+        return false;
+    }
+
+    // Cash on delivery reaches Processing at checkout, before the money is
+    // collected, so it counts as paid only once it is Completed.
+    return 'cod' !== $order->get_payment_method() || $order->has_status('completed');
+}
+
+/**
+ * Step 2: queue a post for an order whose status just changed.
+ *
+ * @param int    $order_id Order id.
+ * @param string $status   paid, cancelled or refunded.
+ * @param int    $attempt  Attempt number, from 1.
+ * @param int    $delay    Seconds to wait before sending.
+ */
+function searchx_orders_queue($order_id, $status, $attempt = 1, $delay = 0) {
+    if (!searchx_orders_active()) {
+        return;
+    }
+
+    $args = array((int) $order_id, (string) $status, (int) $attempt);
+
+    if (function_exists('as_enqueue_async_action') && function_exists('as_schedule_single_action')) {
+        if (function_exists('as_has_scheduled_action') && as_has_scheduled_action(SEARCHX_ORDER_ACTION, $args, 'searchx')) {
+            return;
+        }
+
+        if ($delay > 0) {
+            as_schedule_single_action(time() + $delay, SEARCHX_ORDER_ACTION, $args, 'searchx');
+        } else {
+            as_enqueue_async_action(SEARCHX_ORDER_ACTION, $args, 'searchx');
+        }
+
+        return;
+    }
+
+    // No Action Scheduler (it ships with WooCommerce, so this is a fallback):
+    // fire and forget, so the status change never waits for SearchX.
+    searchx_orders_send($order_id, $status, $attempt, false);
+}
+
+/**
+ * @param int           $order_id Order id.
+ * @param WC_Order|null $order    Order, when WooCommerce passes it.
+ */
+function searchx_orders_on_processing($order_id, $order = null) {
+    $order = $order instanceof WC_Order ? $order : wc_get_order($order_id);
+
+    if ($order && 'cod' !== $order->get_payment_method()) {
+        searchx_orders_queue($order_id, 'paid');
+    }
+}
+add_action('woocommerce_order_status_processing', 'searchx_orders_on_processing', 10, 2);
+
+/**
+ * @param int $order_id Order id.
+ */
+function searchx_orders_on_completed($order_id) {
+    searchx_orders_queue($order_id, 'paid');
+}
+add_action('woocommerce_order_status_completed', 'searchx_orders_on_completed');
+
+/**
+ * @param int $order_id Order id.
+ */
+function searchx_orders_on_cancelled($order_id) {
+    searchx_orders_queue($order_id, 'cancelled');
+}
+add_action('woocommerce_order_status_cancelled', 'searchx_orders_on_cancelled');
+
+/**
+ * @param int $order_id Order id.
+ */
+function searchx_orders_on_refunded($order_id) {
+    searchx_orders_queue($order_id, 'refunded');
+}
+add_action('woocommerce_order_status_refunded', 'searchx_orders_on_refunded');
+
+/**
+ * The body posted to SearchX. Order lines and totals only: no customer
+ * details.
+ *
+ * @param WC_Order $order  Order.
+ * @param string   $status paid, cancelled or refunded.
+ * @return array
+ */
+function searchx_orders_payload($order, $status) {
+    $items = array();
+
+    foreach ($order->get_items() as $item) {
+        if (!($item instanceof WC_Order_Item_Product)) {
+            continue;
+        }
+
+        $product = $item->get_product();
+        $qty     = (float) $item->get_quantity();
+
+        $items[] = array(
+            'product_id' => (string) $item->get_product_id(),
+            'sku'        => $product ? substr((string) $product->get_sku(), 0, 255) : '',
+            'name'       => substr((string) $item->get_name(), 0, 500),
+            'qty'        => $qty,
+            'price'      => $qty > 0 ? round((float) $item->get_total() / $qty, 2) : 0.0,
+        );
+
+        // The API accepts up to 500 lines.
+        if (count($items) >= 500) {
+            break;
+        }
+    }
+
+    $session_id = (string) $order->get_meta(SEARCHX_ORDER_SESSION_META);
+    $created    = $order->get_date_created();
+
+    return array(
+        'session_id' => '' !== $session_id ? $session_id : null,
+        'order_id'   => (string) $order->get_id(),
+        'status'     => $status,
+        'currency'   => (string) $order->get_currency(),
+        'total'      => (float) $order->get_total(),
+        'items'      => $items,
+        'created_at' => $created ? $created->date('c') : gmdate('c'),
+    );
+}
+
+/**
+ * Post one order to SearchX. Runs from Action Scheduler. A timeout, a 429 or
+ * a 5xx is tried again later, up to SEARCHX_ORDER_MAX_ATTEMPTS; anything else
+ * is logged to WooCommerce > Status > Logs (source "searchx").
+ *
+ * @param int    $order_id Order id.
+ * @param string $status   paid, cancelled or refunded.
+ * @param int    $attempt  Attempt number, from 1.
+ * @param bool   $blocking Wait for SearchX's answer.
+ * @return bool Whether SearchX accepted the order (always true when not blocking).
+ */
+function searchx_orders_send($order_id, $status = 'paid', $attempt = 1, $blocking = true) {
+    if (!searchx_orders_active() || !in_array($status, array('paid', 'cancelled', 'refunded'), true)) {
+        return false;
+    }
+
+    $order = wc_get_order($order_id);
+
+    if (!$order || !searchx_orders_status_is_current($order, $status)) {
+        return false;
+    }
+
+    $config  = searchx_config();
+    $api_url = searchx_resolve_api_page_url($config['api_page_url']) ?: searchx_resolve_api_page_url(SEARCHX_DEFAULT_API_PAGE_URL);
+
+    if ('' === $api_url) {
+        return false;
+    }
+
+    $response = wp_remote_post(
+        $api_url . '/applications/' . rawurlencode(trim((string) $config['app_id'])) . '/orders',
+        array(
+            'timeout'     => 3,
+            'blocking'    => (bool) $blocking,
+            'redirection' => 0,
+            'headers'     => array(
+                'Authorization' => 'Bearer ' . trim((string) $config['api_key']),
+                'Content-Type'  => 'application/json',
+                'Accept'        => 'application/json',
+            ),
+            'body'        => wp_json_encode(searchx_orders_payload($order, $status)),
+        )
+    );
+
+    if (!$blocking) {
+        return true;
+    }
+
+    $code = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
+
+    if ($code >= 200 && $code < 300) {
+        return true;
+    }
+
+    $retry = (0 === $code || 408 === $code || 429 === $code || $code >= 500) && $attempt < SEARCHX_ORDER_MAX_ATTEMPTS;
+
+    if (function_exists('wc_get_logger')) {
+        wc_get_logger()->warning(
+            sprintf(
+                'SearchX did not accept order %1$s (%2$s): %3$s%4$s',
+                $order->get_id(),
+                $status,
+                $code ? 'HTTP ' . $code : 'no response',
+                $retry ? ', trying again later' : ''
+            ),
+            array('source' => 'searchx')
+        );
+    }
+
+    if ($retry) {
+        searchx_orders_queue($order_id, $status, $attempt + 1, 300 * $attempt);
+    }
+
+    return false;
+}
+add_action(SEARCHX_ORDER_ACTION, 'searchx_orders_send', 10, 3);
+
+/**
+ * Tell the merchant to remove the hand-pasted hook once the plugin can send
+ * orders itself.
+ */
+function searchx_orders_snippet_notice() {
+    if (!searchx_send_orders_enabled() || !searchx_orders_snippet_loaded() || !current_user_can('manage_woocommerce')) {
+        return;
+    }
+
+    $screen = function_exists('get_current_screen') ? get_current_screen() : null;
+
+    if (!$screen || !in_array($screen->id, array('dashboard', 'plugins', 'woocommerce_page_wc-settings'), true)) {
+        return;
+    }
+
+    echo '<div class="notice notice-warning"><p>';
+    echo esc_html__('SearchX: the Sales from search code is still pasted in your theme or a custom plugin, so SearchX for WooCommerce is not sending orders itself. Remove that code to let the plugin send them. Until then, the pasted code keeps sending them.', 'searchx-for-woocommerce');
+    echo '</p></div>';
+}
+add_action('admin_notices', 'searchx_orders_snippet_notice');
+
+/**
+ * WP Consent API: declare that SearchX follows the shopper's choice, which it
+ * does while "Wait for the shopper's consent" is on.
+ *
+ * @return bool
+ */
+function searchx_consent_api_registered() {
+    return searchx_wait_for_cookie_consent();
+}
+add_filter('wp_consent_api_registered_' . plugin_basename(__FILE__), 'searchx_consent_api_registered');
+
+/**
+ * Describe the SearchX cookies to the WP Consent API, for cookie banners and
+ * cookie policies that list them.
+ */
+function searchx_register_consent_cookies() {
+    if (!function_exists('wp_add_cookie_info')) {
+        return;
+    }
+
+    $config = searchx_config();
+    $app_id = preg_replace('/[^A-Za-z0-9_-]/', '_', trim((string) $config['app_id']));
+
+    if ('' === $app_id) {
+        return;
+    }
+
+    wp_add_cookie_info('_sx_sid_' . $app_id, 'SearchX', 'statistics', __('30 minutes', 'searchx-for-woocommerce'), __('The shopper\'s current search session, so searches, clicks and orders in one visit are counted together.', 'searchx-for-woocommerce'));
+    wp_add_cookie_info('_sx_last_sid_' . $app_id, 'SearchX', 'statistics', __('7 days', 'searchx-for-woocommerce'), __('The last session in which the shopper used search, so an order placed later can be counted as a sale from search.', 'searchx-for-woocommerce'));
+}
+add_action('init', 'searchx_register_consent_cookies');
