@@ -3,7 +3,7 @@
 Plugin Name: SearchX for WooCommerce
 Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
 Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
-Version: 2.5.1
+Version: 2.6.2
 Author: SearchX
 Author URI: https://searchxengine.ai
 License: GPLv2 or later
@@ -12,7 +12,7 @@ Requires Plugins: woocommerce
 Requires at least: 6.5
 Requires PHP: 7.4
 WC requires at least: 8.0
-WC tested up to: 10.9
+WC tested up to: 11.3
 Text Domain: searchx-for-woocommerce
 */
 
@@ -20,10 +20,301 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SEARCHX_PLUGIN_VERSION', '2.5.1');
+define('SEARCHX_PLUGIN_VERSION', '2.6.2');
 define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
 define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
+define('SEARCHX_SDK_ARTIFACTS_URL', 'https://sdk.searchxengine.ai/sdk-artifacts.json');
 define('SEARCHX_BROWSER_PROXY_API_KEY', 'searchx-wordpress-proxy');
+define('SEARCHX_SETTINGS_FRESH_SECONDS', 300);
+
+/**
+ * Runtime cache helpers. Authentication and search responses are deliberately
+ * excluded: only the relatively static search-settings payload and SDK asset
+ * are cached here.
+ */
+function searchx_settings_cache_ttl() {
+    if (!searchx_resolve_bool('searchx_settings_cache_enabled', true)) {
+        return 0;
+    }
+
+    $duration = get_option('searchx_settings_cache_duration', '86400');
+
+    return in_array((string) $duration, array('3600', '86400', '604800'), true)
+        ? absint($duration)
+        : 86400;
+}
+
+function searchx_settings_cache_key($url) {
+    return 'searchx_settings_' . md5((string) $url);
+}
+
+function searchx_store_settings_cache($cache_key, $data, $status, $max_age) {
+    set_transient(
+        $cache_key,
+        array(
+            'data'       => $data,
+            'status'     => (int) $status,
+            'fetched_at' => time(),
+        ),
+        $max_age
+    );
+
+    $cache_keys = get_option('searchx_settings_cache_keys', array());
+    $cache_keys = is_array($cache_keys) ? $cache_keys : array();
+
+    if (!in_array($cache_key, $cache_keys, true)) {
+        $cache_keys[] = $cache_key;
+        update_option('searchx_settings_cache_keys', $cache_keys, false);
+    }
+
+    update_option('searchx_settings_cache_last_updated', time(), false);
+}
+
+function searchx_schedule_settings_refresh($upstream_url) {
+    if (!wp_next_scheduled('searchx_refresh_settings_cache_event', array($upstream_url))) {
+        wp_schedule_single_event(time(), 'searchx_refresh_settings_cache_event', array($upstream_url));
+    }
+}
+
+function searchx_clear_runtime_cache() {
+    $cache_keys = get_option('searchx_settings_cache_keys', array());
+
+    if (is_array($cache_keys)) {
+        foreach ($cache_keys as $cache_key) {
+            delete_transient($cache_key);
+        }
+    }
+
+    delete_option('searchx_settings_cache_keys');
+    delete_option('searchx_settings_cache_last_updated');
+    wp_clear_scheduled_hook('searchx_refresh_settings_cache_event');
+    delete_option('searchx_sdk_cache_checked_at');
+    delete_option('searchx_sdk_cache_meta');
+
+    list($sdk_path) = searchx_sdk_cache_paths();
+
+    if ('' !== $sdk_path && is_file($sdk_path)) {
+        wp_delete_file($sdk_path);
+    }
+}
+
+function searchx_refresh_settings_cache_event($upstream_url) {
+    $max_age = searchx_settings_cache_ttl();
+
+    if (0 === $max_age) {
+        return;
+    }
+
+    $config = searchx_config();
+    $api_key = trim((string) $config['api_key']);
+
+    if ('' === $api_key || !wp_http_validate_url($upstream_url)) {
+        return;
+    }
+
+    $response = wp_remote_get(
+        esc_url_raw($upstream_url),
+        array(
+            'timeout' => 15,
+            'headers' => array(
+                'Accept'            => 'application/json',
+                'Authorization'     => 'Bearer ' . $api_key,
+                'X-SearchX-API-Key' => $api_key,
+            ),
+        )
+    );
+
+    if (is_wp_error($response)) {
+        return;
+    }
+
+    $status = (int) wp_remote_retrieve_response_code($response);
+    $body   = wp_remote_retrieve_body($response);
+    $data   = '' !== $body ? json_decode($body, true) : null;
+
+    if ($status < 200 || $status >= 300 || ('' !== $body && JSON_ERROR_NONE !== json_last_error())) {
+        return;
+    }
+
+    searchx_store_settings_cache(searchx_settings_cache_key($upstream_url), $data, $status, $max_age);
+}
+add_action('searchx_refresh_settings_cache_event', 'searchx_refresh_settings_cache_event');
+
+function searchx_sdk_cache_enabled() {
+    return searchx_resolve_bool('searchx_sdk_cache_enabled', true);
+}
+
+function searchx_sdk_cache_paths() {
+    $directory = trailingslashit(plugin_dir_path(__FILE__)) . 'cache';
+    $url_base  = trailingslashit(plugin_dir_url(__FILE__)) . 'cache';
+    $filename   = 'searchx-sdk-' . md5(SEARCHX_DEFAULT_SDK_URL) . '.js';
+
+    $site_host  = wp_parse_url(home_url(), PHP_URL_HOST);
+    $cache_host = wp_parse_url($url_base, PHP_URL_HOST);
+
+    if (empty($site_host) || empty($cache_host) || 0 !== strcasecmp($site_host, $cache_host)) {
+        return array('', '');
+    }
+
+    return array(
+        trailingslashit($directory) . $filename,
+        trailingslashit($url_base) . $filename,
+    );
+}
+
+function searchx_refresh_sdk_cache() {
+    if (!searchx_sdk_cache_enabled()) {
+        return false;
+    }
+
+    list($path) = searchx_sdk_cache_paths();
+
+    if ('' === $path) {
+        return false;
+    }
+
+    update_option('searchx_sdk_cache_checked_at', time(), false);
+
+    $manifest_response = wp_remote_get(SEARCHX_SDK_ARTIFACTS_URL, array('timeout' => 20));
+
+    if (is_wp_error($manifest_response) || 200 !== (int) wp_remote_retrieve_response_code($manifest_response)) {
+        return false;
+    }
+
+    $manifest = json_decode(wp_remote_retrieve_body($manifest_response), true);
+    $expected_sha256 = is_array($manifest) && isset($manifest['sha256'])
+        ? strtolower((string) $manifest['sha256'])
+        : '';
+    $stable_filename = wp_basename((string) wp_parse_url(SEARCHX_DEFAULT_SDK_URL, PHP_URL_PATH));
+
+    if (
+        !is_array($manifest)
+        || JSON_ERROR_NONE !== json_last_error()
+        || empty($manifest['stable'])
+        || $stable_filename !== (string) $manifest['stable']
+        || !preg_match('/^[a-f0-9]{64}$/', $expected_sha256)
+    ) {
+        return false;
+    }
+
+    $response = wp_remote_get(SEARCHX_DEFAULT_SDK_URL, array('timeout' => 20));
+
+    if (is_wp_error($response) || 200 !== (int) wp_remote_retrieve_response_code($response)) {
+        return false;
+    }
+
+    $body = wp_remote_retrieve_body($response);
+
+    if (
+        '' === $body
+        || false === strpos($body, 'SearchXSDK')
+        || !hash_equals($expected_sha256, hash('sha256', $body))
+    ) {
+        return false;
+    }
+
+    $directory = dirname($path);
+
+    if (!wp_mkdir_p($directory)) {
+        return false;
+    }
+
+    // Write beside the live file and rename it into place so the web server
+    // can never serve a partially written JavaScript bundle during refresh.
+    $temporary_path = $path . '.tmp-' . wp_generate_uuid4();
+
+    if (false === file_put_contents($temporary_path, $body, LOCK_EX)) {
+        wp_delete_file($temporary_path);
+
+        return false;
+    }
+
+    global $wp_filesystem;
+
+    if (!function_exists('WP_Filesystem')) {
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+    }
+
+    if (!WP_Filesystem() || !$wp_filesystem) {
+        wp_delete_file($temporary_path);
+
+        return false;
+    }
+
+    // Move the complete temporary file into place so the web server can
+    // never serve a partially written JavaScript bundle during refresh.
+    $renamed = $wp_filesystem->move($temporary_path, $path, true);
+
+    if (!$renamed) {
+        wp_delete_file($temporary_path);
+
+        return false;
+    }
+
+    update_option(
+        'searchx_sdk_cache_meta',
+        array(
+            'updated_at' => time(),
+            'size'       => strlen($body),
+            'sha256'     => hash('sha256', $body),
+        ),
+        false
+    );
+
+    return true;
+}
+
+function searchx_sdk_url() {
+    if (!searchx_sdk_cache_enabled()) {
+        return SEARCHX_DEFAULT_SDK_URL;
+    }
+
+    list($path, $url) = searchx_sdk_cache_paths();
+    $sdk_meta = get_option('searchx_sdk_cache_meta', array());
+    $sha256   = is_array($sdk_meta) ? strtolower((string) ($sdk_meta['sha256'] ?? '')) : '';
+
+    if (
+        '' === $path
+        || '' === $url
+        || !is_readable($path)
+        || !preg_match('/^[a-f0-9]{64}$/', $sha256)
+    ) {
+        return SEARCHX_DEFAULT_SDK_URL;
+    }
+
+    return add_query_arg('searchx_ver', $sha256, $url);
+}
+
+function searchx_maybe_schedule_sdk_refresh() {
+    if (!searchx_sdk_cache_enabled()) {
+        return;
+    }
+
+    list($path, $url) = searchx_sdk_cache_paths();
+    $checked_at      = absint(get_option('searchx_sdk_cache_checked_at', 0));
+    $interval        = absint(get_option('searchx_sdk_cache_check_interval', 86400));
+
+    if ($interval <= 0) {
+        $interval = 86400;
+    }
+
+    // An unavailable local cache is still checked only once per interval.
+    // searchx_refresh_sdk_cache() records checked_at before making network
+    // requests, so failed downloads or writes are throttled as well.
+    if ('' === $path || '' === $url) {
+        return;
+    }
+
+    if ($checked_at > 0 && time() - $checked_at < $interval) {
+        return;
+    }
+
+    if (!wp_next_scheduled('searchx_refresh_sdk_cache_event')) {
+        wp_schedule_single_event(time() + 1, 'searchx_refresh_sdk_cache_event');
+    }
+}
+
+add_action('searchx_refresh_sdk_cache_event', 'searchx_refresh_sdk_cache');
 
 // SearchX renders shortcodes, proxies API calls, and uses standard
 // WooCommerce/YITH APIs for shopper actions. It never reads or writes orders,
@@ -163,16 +454,26 @@ function searchx_resolve_bool($option_name, $default) {
  * @return array
  */
 function searchx_config() {
+    $request_mode = searchx_resolve_text('searchx_search_request_mode', '', 'proxy');
+    if (!in_array($request_mode, array('proxy', 'direct'), true)) {
+        $request_mode = 'proxy';
+    }
+
+    $private_api_key = searchx_resolve_text('searchx_api_key', 'SEARCHX_API_KEY', '');
+    $public_api_key  = searchx_resolve_text('searchx_public_key', 'SEARCHX_PUBLIC_KEY', '');
+
     return apply_filters(
         'searchx_config',
         array(
             'app_id'            => searchx_resolve_text('searchx_app_id', 'SEARCHX_APP_ID', ''),
-            'api_key'           => searchx_resolve_text('searchx_api_key', 'SEARCHX_API_KEY', ''),
+            'api_key'           => $private_api_key,
+            'public_api_key'    => $public_api_key,
+            'request_mode'      => $request_mode,
             'api_page_url'      => searchx_resolve_text('searchx_api_page_url', 'SEARCHX_API_PAGE_URL', SEARCHX_DEFAULT_API_PAGE_URL),
             // The SDK always loads from the official SearchX CDN. Custom widget
             // CSS and translations are configured in the SearchX admin and
             // delivered to the SDK via the search-settings API at runtime.
-            'sdk_url'           => SEARCHX_DEFAULT_SDK_URL,
+            'sdk_url'           => searchx_sdk_url(),
             'default_language'  => searchx_resolve_text('searchx_default_language', 'SEARCHX_DEFAULT_LANGUAGE', 'en'),
             'settings'          => array(
                 // Layout & behaviour
@@ -221,6 +522,11 @@ function searchx_config() {
 function searchx_browser_config() {
     $config   = searchx_config();
     $settings = $config['settings'];
+    $direct   = 'direct' === $config['request_mode'];
+    $browser_api_key = $direct ? trim((string) $config['public_api_key']) : SEARCHX_BROWSER_PROXY_API_KEY;
+    $browser_api_url = $direct
+        ? (searchx_resolve_api_page_url($config['api_page_url']) ?: searchx_resolve_api_page_url(SEARCHX_DEFAULT_API_PAGE_URL))
+        : searchx_proxy_url();
 
     // Strip empty optional text settings so the SDK can apply its own defaults.
     foreach (array('defaultPlaceholder', 'cartButtonText', 'wishlistButtonText') as $optional_key) {
@@ -231,8 +537,8 @@ function searchx_browser_config() {
 
     $sdk_config = array(
         'app_id'     => $config['app_id'],
-        'api_key'    => SEARCHX_BROWSER_PROXY_API_KEY,
-        'apiPageURL' => searchx_proxy_url(),
+        'api_key'    => $browser_api_key,
+        'apiPageURL' => $browser_api_url,
         'settings'   => $settings,
         'components' => array(
             'SearchBar'  => array('roots' => searchx_bar_roots()),
@@ -280,38 +586,13 @@ add_filter('rest_allowed_cors_headers', 'searchx_allowed_cors_headers');
  */
 function searchx_is_configured() {
     $config = searchx_config();
+    $browser_api_key = 'direct' === $config['request_mode']
+        ? $config['public_api_key']
+        : $config['api_key'];
 
     return '' !== trim((string) $config['app_id'])
-        && '' !== trim((string) $config['api_key'])
-        && '' !== trim((string) $config['api_page_url'])
+        && '' !== trim((string) $browser_api_key)
         && '' !== trim((string) $config['sdk_url']);
-}
-
-/**
- * Whether the current request appears to contain a SearchX shortcode.
- *
- * @return bool
- */
-function searchx_current_request_has_shortcode() {
-    // Best-effort hint for pre-enqueueing during wp_enqueue_scripts. This only
-    // inspects post_content, so shortcodes inside template parts, reusable
-    // blocks, FSE templates, or widgets won't be detected here. The shortcode
-    // callbacks call searchx_enqueue_assets() directly as a lazy fallback; when
-    // that happens after wp_head has fired, WordPress prints the enqueued
-    // 'searchx-integration' style (and its inline CSS) via the late-styles pass
-    // in the footer.
-    if (!is_singular()) {
-        return false;
-    }
-
-    $post = get_post();
-
-    if (!$post || empty($post->post_content)) {
-        return false;
-    }
-
-    return has_shortcode($post->post_content, 'searchx_bar')
-        || has_shortcode($post->post_content, 'searchx_page');
 }
 
 /**
@@ -514,6 +795,25 @@ function searchx_proxy_allowed_hosts() {
 }
 
 /**
+ * Resolve an allowlisted SearchX API base URL for browser or proxy use.
+ *
+ * @param string $url Candidate API base URL.
+ * @return string
+ */
+function searchx_resolve_api_page_url($url) {
+    $url = untrailingslashit(esc_url_raw(trim((string) $url)));
+
+    if ('' === $url || !wp_http_validate_url($url)) {
+        return '';
+    }
+
+    $host          = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
+    $allowed_hosts = array_map('strtolower', searchx_proxy_allowed_hosts());
+
+    return '' !== $host && in_array($host, $allowed_hosts, true) ? $url : '';
+}
+
+/**
  * Best-effort client IP for proxy rate-limiting buckets.
  *
  * REMOTE_ADDR by default. Sites behind a trusted reverse proxy can opt in to
@@ -553,10 +853,17 @@ function searchx_get_client_ip() {
  */
 function searchx_proxy_rate_limit_hit($key, $window) {
     if (wp_using_ext_object_cache()) {
+        // The add-first path makes the first request one atomic cache
+        // operation. A concurrent request that loses the add races only on
+        // the increment, which persistent object caches implement atomically.
+        if (wp_cache_add($key, 1, 'searchx', $window * 2)) {
+            return 1;
+        }
+
         $count = wp_cache_incr($key, 1, 'searchx');
 
         if (false === $count) {
-            wp_cache_add($key, 0, 'searchx', $window * 2);
+            wp_cache_add($key, 1, 'searchx', $window * 2);
             $count = wp_cache_incr($key, 1, 'searchx');
         }
 
@@ -664,6 +971,46 @@ function searchx_proxy_rate_limit() {
 }
 
 /**
+ * Validate a JSON response without requiring PHP 8.3.
+ *
+ * @param string $body Upstream response body.
+ * @return bool
+ */
+function searchx_proxy_is_valid_json($body) {
+    if (function_exists('json_validate')) {
+        return json_validate($body);
+    }
+
+    json_decode($body);
+
+    return JSON_ERROR_NONE === json_last_error();
+}
+
+/**
+ * Serve a validated upstream JSON body without decoding and re-encoding it.
+ *
+ * @param string $body Upstream response body.
+ * @param int    $status Upstream response status.
+ * @return WP_REST_Response
+ */
+function searchx_proxy_raw_json_response($body, $status) {
+    add_filter(
+        'rest_pre_serve_request',
+        function ($served) use ($body, $status) {
+            status_header($status);
+            header('Content-Type: application/json; charset=utf-8');
+            echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Validated JSON is intentionally passed through byte-for-byte.
+
+            return true;
+        },
+        10,
+        1
+    );
+
+    return new WP_REST_Response(null, $status);
+}
+
+/**
  * Forward SDK API requests to SearchX without exposing the private key.
  *
  * @param WP_REST_Request $request REST request.
@@ -768,8 +1115,40 @@ function searchx_proxy_request($request) {
         ARRAY_FILTER_USE_KEY
     );
 
-    if (!empty($query_params)) {
+    $is_search_settings_request = 'GET' === $request->get_method()
+        && preg_match('#^applications/[A-Za-z0-9_-]+/search-settings$#', $decoded_path);
+
+    // Search-settings accepts no query parameters: its app_id comes from the
+    // route. Ignore arbitrary query strings so they cannot bypass the cache
+    // or grow the persistent cache-key index without bound.
+    if (!$is_search_settings_request && !empty($query_params)) {
         $upstream_url = add_query_arg($query_params, $upstream_url);
+    }
+
+    $settings_cache_ttl = searchx_settings_cache_ttl();
+    $settings_cache_key = searchx_settings_cache_key($upstream_url);
+
+    if ($is_search_settings_request && 0 !== $settings_cache_ttl) {
+        $cached_settings = get_transient($settings_cache_key);
+
+        if (
+            is_array($cached_settings)
+            && array_key_exists('data', $cached_settings)
+            && isset($cached_settings['fetched_at'])
+        ) {
+            $cache_age = max(0, time() - absint($cached_settings['fetched_at']));
+
+            if ($cache_age <= $settings_cache_ttl) {
+                if ($cache_age > SEARCHX_SETTINGS_FRESH_SECONDS) {
+                    searchx_schedule_settings_refresh($upstream_url);
+                }
+
+                return new WP_REST_Response(
+                    $cached_settings['data'],
+                    isset($cached_settings['status']) ? (int) $cached_settings['status'] : 200
+                );
+            }
+        }
     }
 
     $headers = array(
@@ -806,12 +1185,28 @@ function searchx_proxy_request($request) {
         $headers['X-Session-ID'] = $session_id;
     }
 
+    // Forward the shopper's IP so SearchX rate-limits each shopper on their
+    // own. Without it every proxied call arrives from this server's IP and
+    // the whole store shares one budget. searchx_get_client_ip() returns a
+    // validated address (or ''), honouring the
+    // `searchx_proxy_client_ip_header` filter for sites behind a proxy.
+    $client_ip = searchx_get_client_ip();
+
+    if ('' !== $client_ip) {
+        $headers['X-SearchX-Client-IP'] = $client_ip;
+    }
+
     $forwarded_user_agent = trim(preg_replace('/[\r\n]+/', '', (string) $request->get_header('user_agent')));
 
     $headers = apply_filters('searchx_proxy_headers', $headers, $request, $config);
 
     $request_args = array(
         'method'      => $request->get_method(),
+        // WordPress defaults to HTTP/1.0. HTTP/1.1 permits keep-alive at the
+        // transport level when the configured HTTP transport can reuse it;
+        // PHP-FPM still remains request-scoped, so this is an optimization and
+        // not an application-level connection pool.
+        'httpversion' => '1.1',
         'timeout'     => 15,
         'redirection' => 0,
         'headers'     => $headers,
@@ -836,11 +1231,27 @@ function searchx_proxy_request($request) {
         );
     }
 
-    $body   = wp_remote_retrieve_body($response);
-    $status = wp_remote_retrieve_response_code($response);
-    $data   = null;
+    $body         = wp_remote_retrieve_body($response);
+    $status       = (int) wp_remote_retrieve_response_code($response);
+    $content_type = (string) wp_remote_retrieve_header($response, 'content-type');
+    $data         = null;
 
     if ('' !== $body) {
+        $is_json_content_type = false !== stripos($content_type, 'application/json');
+
+        if ($is_json_content_type && searchx_proxy_is_valid_json($body)) {
+            // Settings caching needs the structured payload, but the current
+            // browser request can still receive the original upstream bytes.
+            if ($is_search_settings_request && 0 !== $settings_cache_ttl && $status >= 200 && $status < 300) {
+                $data = json_decode($body, true);
+                searchx_store_settings_cache($settings_cache_key, $data, $status, $settings_cache_ttl);
+            }
+
+            return searchx_proxy_raw_json_response($body, $status);
+        }
+
+        // Preserve the existing fallback for valid JSON responses that do not
+        // declare an application/json content type.
         $data = json_decode($body, true);
 
         if (JSON_ERROR_NONE !== json_last_error()) {
@@ -852,6 +1263,10 @@ function searchx_proxy_request($request) {
         }
     }
 
+    if ($is_search_settings_request && 0 !== $settings_cache_ttl && $status >= 200 && $status < 300 && null !== $data) {
+        searchx_store_settings_cache($settings_cache_key, $data, $status, $settings_cache_ttl);
+    }
+
     return new WP_REST_Response($data, $status);
 }
 
@@ -861,11 +1276,21 @@ function searchx_proxy_request($request) {
 function searchx_enqueue_assets() {
     static $enqueued = false;
 
-    if (is_admin() || $enqueued || !searchx_is_configured()) {
+    if (is_admin() || $enqueued) {
         return;
     }
 
-    $config  = searchx_config();
+    $config = searchx_config();
+
+    if (
+        '' === trim((string) $config['app_id'])
+        || '' === trim((string) ('direct' === $config['request_mode'] ? $config['public_api_key'] : $config['api_key']))
+        || '' === trim((string) $config['sdk_url'])
+    ) {
+        return;
+    }
+
+    searchx_maybe_schedule_sdk_refresh();
     $sdk_url = esc_url_raw($config['sdk_url']);
 
     if ('' === $sdk_url || !wp_http_validate_url($sdk_url)) {
@@ -881,11 +1306,13 @@ function searchx_enqueue_assets() {
     $dependencies = array();
 
     if (wp_script_is('react', 'registered')) {
+        wp_script_add_data('react', 'strategy', 'defer');
         wp_enqueue_script('react');
         $dependencies[] = 'react';
     }
 
     if (wp_script_is('react-dom', 'registered')) {
+        wp_script_add_data('react-dom', 'strategy', 'defer');
         wp_enqueue_script('react-dom');
         $dependencies[] = 'react-dom';
     }
@@ -895,7 +1322,10 @@ function searchx_enqueue_assets() {
         $sdk_url,
         $dependencies,
         SEARCHX_PLUGIN_VERSION,
-        true
+        array(
+            'in_footer' => false,
+            'strategy'  => 'defer',
+        )
     );
 
     wp_register_style(
@@ -907,14 +1337,53 @@ function searchx_enqueue_assets() {
     wp_enqueue_style('searchx-integration');
     wp_add_inline_style('searchx-integration', searchx_inline_css());
 
-    wp_add_inline_script('searchx-sdk', searchx_inline_js(), 'after');
+    // Register the bootstrap before the deferred SDK. WordPress cannot keep a
+    // script deferred when it has an inline script attached after the handle.
+    // The bootstrap only listens for DOMContentLoaded, so it is safe to run
+    // before the SDK itself has been evaluated.
+    wp_add_inline_script('searchx-sdk', searchx_inline_js(), 'before');
 }
+
+/**
+ * Warm only the API origin that this page's direct-mode SDK will use.
+ */
+function searchx_resource_hints($urls, $relation_type) {
+    if ('preconnect' !== $relation_type || is_admin() || !wp_script_is('searchx-sdk', 'enqueued')) {
+        return $urls;
+    }
+    $config = searchx_config();
+    if ('direct' !== $config['request_mode']) {
+        return $urls;
+    }
+    $browser = searchx_browser_config();
+    $parts = wp_parse_url($browser['apiPageURL']);
+    if (!$parts || empty($parts['host']) || !in_array($parts['scheme'] ?? '', array('http', 'https'), true)) {
+        return $urls;
+    }
+    $origin = $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
+    if (rtrim(home_url(), '/') === $origin) {
+        return $urls;
+    }
+    foreach ($urls as $hint) {
+        $href = is_array($hint) ? ($hint['href'] ?? '') : $hint;
+        if (rtrim($href, '/') === $origin && is_array($hint) && isset($hint['crossorigin']) && in_array($hint['crossorigin'], array('', 'anonymous'), true)) {
+            return $urls;
+        }
+    }
+    $urls[] = array('href' => $origin, 'crossorigin' => 'anonymous');
+    return $urls;
+}
+add_filter('wp_resource_hints', 'searchx_resource_hints', 10, 2);
 
 /**
  * Preload assets for normal post/page shortcode usage.
  */
 function searchx_enqueue_assets_when_needed() {
-    if (searchx_current_request_has_shortcode()) {
+    // Enqueue during the frontend asset phase rather than waiting for a
+    // shortcode callback. Shortcodes can be rendered from archives, widgets,
+    // template parts, or blocks after wp_head has already printed its scripts;
+    // enqueueing there would force this handle below the footer.
+    if (searchx_resolve_bool('searchx_load_on_all_pages', true)) {
         searchx_enqueue_assets();
     }
 }
@@ -1159,6 +1628,23 @@ function searchx_settings_fields() {
             'desc_tip' => __('Your private SearchX API key. This is used server-side by the SearchX proxy and is not sent to the browser.', 'searchx-for-woocommerce'),
         ),
         array(
+            'title'    => __('Search requests', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_search_request_mode',
+            'type'     => 'select',
+            'default'  => 'proxy',
+            'options'  => array(
+                'proxy'  => __('Through WordPress (recommended)', 'searchx-for-woocommerce'),
+                'direct' => __('Direct to SearchX', 'searchx-for-woocommerce'),
+            ),
+            'desc_tip' => __('Proxy mode keeps the private API key on the server. Direct mode removes the WordPress hop and requires a SearchX public browser key restricted to this application website origin.', 'searchx-for-woocommerce'),
+        ),
+        array(
+            'title'    => __('Public browser key', 'searchx-for-woocommerce'),
+            'id'       => 'searchx_public_key',
+            'type'     => 'password',
+            'desc_tip' => __('Used only when Direct to SearchX is selected. Create a public_search key for this application in SearchX API Keys; never paste the private server key here.', 'searchx-for-woocommerce'),
+        ),
+        array(
             'title'       => __('API URL', 'searchx-for-woocommerce'),
             'id'          => 'searchx_api_page_url',
             'type'        => 'text',
@@ -1180,6 +1666,13 @@ function searchx_settings_fields() {
             'title' => __('Layout & behaviour', 'searchx-for-woocommerce'),
             'type'  => 'title',
             'id'    => 'searchx_settings_behaviour',
+        ),
+        array(
+            'title'   => __('Load SearchX assets on all pages', 'searchx-for-woocommerce'),
+            'desc'    => __('Load the SearchX SDK and initialize it on every frontend page. Keep enabled when the search bar is placed in a site-wide header, menu, widget or theme template; disable to load SearchX only when a shortcode renders.', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_load_on_all_pages',
+            'type'    => 'checkbox',
+            'default' => 'yes',
         ),
         array(
             'title'             => __('Roots per shortcode', 'searchx-for-woocommerce'),
@@ -1398,6 +1891,52 @@ function searchx_settings_fields() {
             'type' => 'sectionend',
             'id'   => 'searchx_settings_labels',
         ),
+        array(
+            'title' => __('Caching', 'searchx-for-woocommerce'),
+            'type'  => 'title',
+            'desc'  => __('Cache static SearchX configuration and the SDK on this WordPress host. Search settings refresh in the background after 5 minutes and are never served beyond the selected maximum age. Authentication and search responses are never cached.', 'searchx-for-woocommerce'),
+            'id'    => 'searchx_settings_cache',
+        ),
+        array(
+            'title'   => __('Cache search settings', 'searchx-for-woocommerce'),
+            'desc'    => __('Use the WordPress-side cache for application search-settings.', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_settings_cache_enabled',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('Settings cache maximum age', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_settings_cache_duration',
+            'type'    => 'select',
+            'default' => '86400',
+            'options' => array(
+                '3600'   => __('1 hour', 'searchx-for-woocommerce'),
+                '86400'  => __('1 day', 'searchx-for-woocommerce'),
+                '604800' => __('1 week', 'searchx-for-woocommerce'),
+            ),
+        ),
+        array(
+            'title'   => __('Cache SDK script locally', 'searchx-for-woocommerce'),
+            'desc'    => __('Load the SearchX SDK from WordPress after the first successful download, avoiding late CDN script loading on the frontend.', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_sdk_cache_enabled',
+            'type'    => 'checkbox',
+            'default' => 'yes',
+        ),
+        array(
+            'title'   => __('SDK update check', 'searchx-for-woocommerce'),
+            'id'      => 'searchx_sdk_cache_check_interval',
+            'type'    => 'select',
+            'default' => '86400',
+            'options' => array(
+                '3600'  => __('Hourly', 'searchx-for-woocommerce'),
+                '86400' => __('Daily', 'searchx-for-woocommerce'),
+                '604800' => __('Weekly', 'searchx-for-woocommerce'),
+            ),
+        ),
+        array(
+            'type' => 'sectionend',
+            'id'   => 'searchx_settings_cache',
+        ),
     );
 }
 
@@ -1419,8 +1958,82 @@ add_filter('woocommerce_settings_tabs_array', 'searchx_add_settings_tab', 51);
  */
 function searchx_settings_tab_content() {
     woocommerce_admin_fields(searchx_settings_fields());
+
+    $settings_updated = absint(get_option('searchx_settings_cache_last_updated', 0));
+    $sdk_meta         = get_option('searchx_sdk_cache_meta', array());
+    $sdk_checked      = absint(get_option('searchx_sdk_cache_checked_at', 0));
+    $sdk_updated      = is_array($sdk_meta) ? absint($sdk_meta['updated_at'] ?? 0) : 0;
+    $sdk_exists       = false;
+    list($sdk_path)   = searchx_sdk_cache_paths();
+
+    if ('' !== $sdk_path) {
+        $sdk_exists = is_readable($sdk_path);
+    }
+
+    $format_cache_time = function ($timestamp) {
+        return $timestamp
+            ? wp_date(
+                get_option('date_format') . ' ' . get_option('time_format'),
+                $timestamp
+            )
+            : __('Not populated yet', 'searchx-for-woocommerce');
+    };
+
+    echo '<div class="searchx-cache-status" style="margin: 1em 0; padding: 12px 16px; border: 1px solid #c3c4c7; background: #fff;">';
+    echo '<p style="margin: 0 0 8px;"><strong>' . esc_html__('Cache status', 'searchx-for-woocommerce') . '</strong></p>';
+    echo '<p style="margin: 4px 0;">' . esc_html__('Search settings last populated:', 'searchx-for-woocommerce') . ' ' . esc_html($format_cache_time($settings_updated)) . '</p>';
+    echo '<p style="margin: 4px 0;">' . esc_html__('SDK last downloaded:', 'searchx-for-woocommerce') . ' ' . esc_html($format_cache_time($sdk_updated)) . '</p>';
+    echo '<p style="margin: 4px 0 0;">' . esc_html__('SDK last update check:', 'searchx-for-woocommerce') . ' ' . esc_html($format_cache_time($sdk_checked)) . ($sdk_exists ? '' : ' — ' . esc_html__('No local SDK copy yet', 'searchx-for-woocommerce')) . '</p>';
+    echo '</div>';
+
+    echo '<p class="submit">';
+    echo '<a class="button" href="' . esc_url(wp_nonce_url(admin_url('admin-post.php?action=searchx_clear_cache'), 'searchx_clear_cache')) . '">';
+    echo esc_html__('Clear SearchX settings and SDK cache', 'searchx-for-woocommerce');
+    echo '</a></p>';
 }
 add_action('woocommerce_settings_tabs_searchx', 'searchx_settings_tab_content');
+
+function searchx_clear_cache_action() {
+    if (!current_user_can('manage_woocommerce')) {
+        wp_die(esc_html__('You are not allowed to clear the SearchX cache.', 'searchx-for-woocommerce'));
+    }
+
+    check_admin_referer('searchx_clear_cache');
+    searchx_clear_runtime_cache();
+
+    wp_safe_redirect(add_query_arg(
+        array(
+            'searchx_cache_cleared'      => '1',
+            'searchx_cache_notice_nonce' => wp_create_nonce('searchx_cache_cleared_notice'),
+        ),
+        wp_get_referer() ?: admin_url('admin.php?page=wc-settings&tab=searchx')
+    ));
+    exit;
+}
+add_action('admin_post_searchx_clear_cache', 'searchx_clear_cache_action');
+
+function searchx_cache_cleared_notice() {
+    if (!isset($_GET['searchx_cache_cleared'], $_GET['searchx_cache_notice_nonce'])) {
+        return;
+    }
+
+    $notice_nonce = sanitize_text_field(wp_unslash($_GET['searchx_cache_notice_nonce']));
+
+    if (!wp_verify_nonce($notice_nonce, 'searchx_cache_cleared_notice')) {
+        return;
+    }
+
+    $cache_cleared = sanitize_key(wp_unslash($_GET['searchx_cache_cleared']));
+
+    if ('1' !== $cache_cleared) {
+        return;
+    }
+
+    echo '<div class="notice notice-success is-dismissible"><p>';
+    echo esc_html__('SearchX settings and SDK cache cleared.', 'searchx-for-woocommerce');
+    echo '</p></div>';
+}
+add_action('admin_notices', 'searchx_cache_cleared_notice');
 
 /**
  * Persist the SearchX tab fields.

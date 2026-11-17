@@ -12,6 +12,8 @@ $searchx_options = array(
     // Credentials & URLs
     'searchx_app_id',
     'searchx_api_key',
+    'searchx_public_key',
+    'searchx_search_request_mode',
     'searchx_api_page_url',
     'searchx_sdk_url',
     'searchx_default_language',
@@ -24,6 +26,16 @@ $searchx_options = array(
     'searchx_default_products_per_page',
     'searchx_compact_pagination',
     'searchx_ai_search_enabled',
+    'searchx_load_on_all_pages',
+    // Runtime cache configuration and metadata.
+    'searchx_settings_cache_enabled',
+    'searchx_settings_cache_duration',
+    'searchx_settings_cache_keys',
+    'searchx_settings_cache_last_updated',
+    'searchx_sdk_cache_enabled',
+    'searchx_sdk_cache_check_interval',
+    'searchx_sdk_cache_checked_at',
+    'searchx_sdk_cache_meta',
     // Search bar popup
     'searchx_show_popup_add_to_cart',
     'searchx_show_popup_search_icon',
@@ -53,8 +65,43 @@ $searchx_options = array(
     'searchx_primary_facet_attribute',
 );
 
+$searchx_cache_keys = get_option('searchx_settings_cache_keys', array());
+
 foreach ($searchx_options as $searchx_option) {
     delete_option($searchx_option);
+}
+
+// Delete known settings transients through the WordPress API first so
+// persistent object caches are invalidated as well as the database.
+if (is_array($searchx_cache_keys)) {
+    foreach ($searchx_cache_keys as $searchx_cache_key) {
+        if (is_string($searchx_cache_key) && '' !== $searchx_cache_key) {
+            delete_transient($searchx_cache_key);
+        }
+    }
+}
+
+delete_option('searchx_settings_cache_keys');
+
+wp_clear_scheduled_hook('searchx_refresh_sdk_cache_event');
+wp_clear_scheduled_hook('searchx_refresh_settings_cache_event');
+
+// Remove both the current plugin-owned cache and the uploads cache used by
+// older plugin versions. Temporary files are included so interrupted writes
+// cannot survive uninstall.
+$searchx_sdk_cache_directories = array(__DIR__ . '/cache');
+$searchx_uploads = wp_upload_dir();
+
+if (empty($searchx_uploads['error']) && !empty($searchx_uploads['basedir'])) {
+    $searchx_sdk_cache_directories[] = trailingslashit($searchx_uploads['basedir']) . 'searchx';
+}
+
+foreach (array_unique($searchx_sdk_cache_directories) as $searchx_sdk_cache_directory) {
+    foreach ((array) glob(trailingslashit($searchx_sdk_cache_directory) . 'searchx-sdk-*.js*') as $searchx_sdk_cache_file) {
+        if (is_file($searchx_sdk_cache_file)) {
+            wp_delete_file($searchx_sdk_cache_file);
+        }
+    }
 }
 
 // Rate-limit counters use bucketed/hash-based transient names, so uninstall
