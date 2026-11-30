@@ -3,7 +3,7 @@
 Plugin Name: SearchX for WooCommerce
 Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
 Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
-Version: 2.7.0
+Version: 2.7.2
 Author: SearchX
 Author URI: https://searchxengine.ai
 License: GPLv2 or later
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SEARCHX_PLUGIN_VERSION', '2.7.0');
+define('SEARCHX_PLUGIN_VERSION', '2.7.2');
 define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
 define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
 define('SEARCHX_SDK_ARTIFACTS_URL', 'https://sdk.searchxengine.ai/sdk-artifacts.json');
@@ -566,6 +566,83 @@ function searchx_config() {
  *
  * @return array
  */
+// Expose checkout eligibility only for an unambiguous minimum-spend rule.
+add_action('woocommerce_blocks_loaded', function () {
+    if (!function_exists('woocommerce_store_api_register_endpoint_data')) {
+        return;
+    }
+    woocommerce_store_api_register_endpoint_data(array(
+        'endpoint' => 'cart',
+        'namespace' => 'searchx',
+        'data_callback' => 'searchx_free_shipping_amounts',
+        'schema_callback' => function () {
+            return array(
+                'eligible_subtotal' => array('type' => 'integer', 'readonly' => true),
+                'threshold' => array('type' => 'integer', 'readonly' => true),
+                'addition_discount_bps' => array('type' => 'integer', 'readonly' => true),
+            );
+        },
+        'schema_type' => ARRAY_A,
+    ));
+});
+
+function searchx_free_shipping_amounts() {
+    $cart = WC()->cart;
+    if (!$cart || !$cart->needs_shipping()) {
+        return array();
+    }
+    $packages = $cart->get_shipping_packages();
+    if (count($packages) !== 1) {
+        return array();
+    }
+    $zone = WC_Shipping_Zones::get_zone_matching_package(reset($packages));
+    $rules = array_filter($zone->get_shipping_methods(true), function ($method) {
+        return 'free_shipping' === $method->id;
+    });
+    if (count($rules) !== 1) {
+        return array();
+    }
+    $rule = reset($rules);
+    if ('min_amount' !== $rule->get_option('requires')) {
+        return array();
+    }
+    $subtotal = $cart->get_displayed_subtotal();
+    if ('yes' !== $rule->get_option('ignore_discounts')) {
+        $subtotal -= $cart->get_discount_total();
+        if ($cart->display_prices_including_tax()) {
+            $subtotal -= $cart->get_discount_tax();
+        }
+    }
+    $scale = 10 ** wc_get_price_decimals();
+    $amounts = array(
+        'eligible_subtotal' => (int) round(max(0, $subtotal) * $scale),
+        'threshold' => (int) round((float) $rule->get_option('min_amount') * $scale),
+    );
+    $coupons = $cart->get_coupons();
+    if (!$coupons || 'yes' === $rule->get_option('ignore_discounts')) {
+        $amounts['addition_discount_bps'] = 0;
+    } elseif (count($coupons) === 1) {
+        $coupon = reset($coupons);
+        if ($coupon->is_type('percent')) {
+            // Use the full rate even when the coupon applies to only some products.
+            $amounts['addition_discount_bps'] = (int) ceil((float) $coupon->get_amount() * 100);
+        }
+    }
+    return $amounts;
+}
+
+function searchx_current_page_language() {
+    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+    $language = apply_filters('wpml_current_language', null);
+    if (!$language && function_exists('pll_current_language')) {
+        $language = pll_current_language('locale');
+    }
+    if (!$language) {
+        $language = get_locale();
+    }
+    return strtolower(str_replace('_', '-', (string) $language));
+}
+
 function searchx_browser_config() {
     $config   = searchx_config();
     $settings = $config['settings'];
@@ -583,6 +660,8 @@ function searchx_browser_config() {
     }
 
     $sdk_config = array(
+        'cart' => array('url' => rest_url('wc/store/v1/cart'), 'format' => 'woocommerce', 'nonce' => wp_create_nonce('wc_store_api')),
+        'pageLanguage' => searchx_current_page_language(),
         'app_id'     => $config['app_id'],
         'api_key'    => $browser_api_key,
         'apiPageURL' => $browser_api_url,
@@ -594,6 +673,10 @@ function searchx_browser_config() {
         'woocommerce' => array(
             'wishlistAddUrl' => esc_url_raw(rest_url('searchx/v1/wishlist/add')),
             'restNonce'      => wp_create_nonce('wp_rest'),
+            // Send to cart from the AI assistant's selections: WooCommerce's
+            // own AJAX add to cart, once per product, then the cart page.
+            'addToCartUrl'   => class_exists('WC_AJAX') ? esc_url_raw(WC_AJAX::get_endpoint('add_to_cart')) : '',
+            'cartUrl'        => function_exists('wc_get_cart_url') ? esc_url_raw(wc_get_cart_url()) : '',
         ),
     );
 
@@ -1197,8 +1280,12 @@ function searchx_proxy_request($request) {
                     searchx_schedule_settings_refresh($upstream_url);
                 }
 
+                $data = $cached_settings['data'];
+                if (is_array($data) && !empty($data['agentic_search_enabled'])) {
+                    $data['agentic_search_enabled'] = false;
+                }
                 return new WP_REST_Response(
-                    $cached_settings['data'],
+                    $data,
                     isset($cached_settings['status']) ? (int) $cached_settings['status'] : 200
                 );
             }
@@ -1289,6 +1376,15 @@ function searchx_proxy_request($request) {
     $status       = (int) wp_remote_retrieve_response_code($response);
     $content_type = (string) wp_remote_retrieve_header($response, 'content-type');
     $data         = null;
+
+    // The JSON proxy cannot stream an agent turn. Keep instant search available.
+    if ($is_search_settings_request && $status >= 200 && $status < 300) {
+        $settings = json_decode($body);
+        if (is_object($settings) && !empty($settings->agentic_search_enabled)) {
+            $settings->agentic_search_enabled = false;
+            $body = wp_json_encode($settings);
+        }
+    }
 
     if ('' !== $body) {
         $is_json_content_type = false !== stripos($content_type, 'application/json');
@@ -1619,6 +1715,48 @@ function searchx_inline_js() {
             '        window.location.href = addToCartUrl.toString();',
             '    });',
             '',
+            '    // Send to cart: every selection from the AI assistant at once. Each is',
+            '    // added with WooCommerce\'s own AJAX add to cart (a variation id is',
+            '    // accepted as is), one after the other, then the cart opens. Claimed',
+            '    // with preventDefault, so the SDK does not also send one',
+            '    // SearchX:addToCart per product (each of those would leave the page).',
+            '    window.addEventListener("SearchX:addToCartMany", function (event) {',
+            '        var products = event.detail && Array.isArray(event.detail.products) ? event.detail.products : [];',
+            '        var woo = searchxConfig.woocommerce || {};',
+            '',
+            '        if (!products.length || !window.fetch || !woo.addToCartUrl || !woo.cartUrl) {',
+            '            return;',
+            '        }',
+            '',
+            '        event.preventDefault();',
+            '',
+            '        var ids = products.map(function (product) {',
+            '            var variant = product && product.variant_id ? String(product.variant_id).trim() : "";',
+            '            var id = product && product.unique_id ? String(product.unique_id).trim() : "";',
+            '            return /^[0-9]+$/.test(variant) ? variant : id;',
+            '        }).filter(function (id) {',
+            '            return /^[0-9]+$/.test(id);',
+            '        });',
+            '',
+            '        ids.reduce(function (previous, id) {',
+            '            return previous.then(function () {',
+            '                var body = new URLSearchParams();',
+            '                body.append("product_id", id);',
+            '                body.append("quantity", "1");',
+            '                return fetch(woo.addToCartUrl, {',
+            '                    method: "POST",',
+            '                    credentials: "same-origin",',
+            '                    headers: { "Content-Type": "application/x-www-form-urlencoded" },',
+            '                    body: body.toString()',
+            '                }).catch(function () {',
+            '                    return null;',
+            '                });',
+            '            });',
+            '        }, Promise.resolve()).then(function () {',
+            '            window.location.href = woo.cartUrl;',
+            '        });',
+            '    });',
+            '',
             '    window.addEventListener("SearchX:addToWishlist", function (event) {',
             '        var product = event.detail && event.detail.product;',
             '        var wishlistAddUrl = searchxConfig.woocommerce && searchxConfig.woocommerce.wishlistAddUrl;',
@@ -1731,7 +1869,7 @@ function searchx_settings_fields() {
                 'direct' => __('Direct to SearchX (recommended)', 'searchx-for-woocommerce'),
                 'proxy'  => __('Through WordPress', 'searchx-for-woocommerce'),
             ),
-            'desc'     => __('Direct to SearchX sends searches straight from the shopper\'s browser to SearchX with a public browser key, so they put no load on WordPress. It needs the Public browser key below. Through WordPress sends each search through this site, which adds your private API key on the server.', 'searchx-for-woocommerce'),
+            'desc'     => __('Direct to SearchX sends searches straight from the shopper\'s browser to SearchX with a public browser key, so they put no load on WordPress. Agentic AI Search requires Direct to SearchX and the Public browser key below. Through WordPress sends each search through this site, which adds your private API key on the server.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'    => __('Public browser key', 'searchx-for-woocommerce'),
@@ -1849,7 +1987,7 @@ function searchx_settings_fields() {
         ),
         array(
             'title'   => __('AI Search', 'searchx-for-woocommerce'),
-            'desc'    => __('Enable AI Search controls', 'searchx-for-woocommerce'),
+            'desc'    => __('Enable AI Search controls (Agentic AI Search requires Direct to SearchX)', 'searchx-for-woocommerce'),
             'id'      => 'searchx_ai_search_enabled',
             'type'    => 'checkbox',
             'default' => 'no',

@@ -4,7 +4,7 @@ Tags: woocommerce, search, live search, product search, analytics
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.7.0
+Stable tag: 2.7.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -98,6 +98,7 @@ This plugin connects to the SearchX service. It is inert until you enter your Se
 * **SearchX API** (`admin.searchxengine.ai`): receives search queries, an anonymous session identifier and analytics events (queries, product clicks, page views, add-to-cart events) so search results and the analytics dashboard work. In the recommended direct mode the shopper's browser calls the API itself with your public browser key; in proxy mode (the plugin's default setting) these requests go through a server-side proxy on your site. No customer names, emails or account data are read from your store. Provider: SearchX — [Terms of Service](https://searchxengine.ai/en/terms-of-service), [Privacy/DPA](https://searchxengine.ai/en/dpa).
 * **SearchX CDN** (`sdk.searchxengine.ai`): provides the SDK JavaScript bundle that renders the search UI, and its SHA-256 artifact manifest. When SDK caching is enabled (the default), the plugin verifies the downloaded bundle against that manifest before serving a copy from its own cache directory, and checks the CDN periodically for updates; the CDN remains the fallback.
 * **OpenAI** (optional, beta AI features only): if you enable AI features with your own OpenAI API key, the queries used by those features are processed by OpenAI under your agreement with OpenAI.
+* **Agentic AI Search** (optional SearchX add-on, works only in Direct to SearchX mode): when a shopper uses the AI shopping assistant, the browser sends the shopper's messages, the conversation so far and the page language to the SearchX API so it can answer. With each assistant request it also reads the current WooCommerce cart through the WooCommerce Store API and sends the item names, product IDs, quantities, prices, the cart total and currency, and, when the store has a single minimum-spend free shipping rule, that threshold. No customer names, emails or addresses are sent. Conversations are processed by SearchX and its [sub-processors](https://searchxengine.ai/en/sub-processors).
 
 * **Orders** (optional, off by default): when you turn on **Send orders to SearchX**, your server sends each paid order to the SearchX API with your private API key, and again if it is cancelled or refunded: order number, status, currency, total, order date, line items (product ID, SKU, name, quantity, price) and the anonymous session identifier. No customer names, emails, addresses or phone numbers.
 
@@ -205,7 +206,7 @@ Core covers up to 20,000 products, Growth up to 50,000 and Scale up to 100,000; 
 
 = What about the AI features? =
 
-AI semantic matching and Ask AI are in beta and optional. SearchX adds no extra charge, but they require your own OpenAI API key (usage billed by OpenAI). Standard search works fully without them.
+AI semantic matching and Ask AI are in beta and optional. SearchX adds no extra charge, but they require your own OpenAI API key (usage billed by OpenAI). Standard search works fully without them. Agentic AI Search, the AI shopping assistant, is a separate SearchX add-on that you turn on in the SearchX admin; it needs Direct to SearchX mode.
 
 = Where is my data processed? =
 
@@ -230,6 +231,12 @@ See the "External services" section above. Search queries and anonymous analytic
 15. Sales from search — paid orders and revenue that came from search, next to your store's total
 
 == Changelog ==
+
+= 2.7.2 =
+* Agentic AI Search reads the current cart for cart questions. Only item names, identifiers, quantities, amounts and currency are shared.
+
+= 2.7.1 =
+* New: Send to cart from the AI assistant. Products a shopper adds to their selections are all added to the WooCommerce cart at once, then the cart opens.
 
 = 2.7.0 =
 * New: Send orders to SearchX. Paid orders feed the Sales from search card with no code to paste. Off by default; orders are sent from your server in the background with your private API key, and no customer details are sent.
@@ -270,6 +277,12 @@ See the "External services" section above. Search queries and anonymous analytic
 * HPOS and Cart/Checkout blocks compatibility declarations.
 
 == Upgrade Notice ==
+
+= 2.7.2 =
+Adds session cart support for Agentic AI Search.
+
+= 2.7.1 =
+The AI assistant's Send to cart adds every selected product to the cart at once.
 
 = 2.7.0 =
 Built-in Sales from search (send paid orders with one setting, off by default) and cookie consent support. Direct mode is now the recommended setting; your current settings are not changed.
