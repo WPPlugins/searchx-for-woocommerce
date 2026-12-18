@@ -3,7 +3,7 @@
 Plugin Name: SearchX for WooCommerce
 Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
 Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
-Version: 2.7.2
+Version: 2.8.1
 Author: SearchX
 Author URI: https://searchxengine.ai
 License: GPLv2 or later
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SEARCHX_PLUGIN_VERSION', '2.7.2');
+define('SEARCHX_PLUGIN_VERSION', '2.8.1');
 define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
 define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
 define('SEARCHX_SDK_ARTIFACTS_URL', 'https://sdk.searchxengine.ai/sdk-artifacts.json');
@@ -119,6 +119,7 @@ function searchx_refresh_settings_cache_event($upstream_url) {
             'headers' => array(
                 'Accept'            => 'application/json',
                 'Authorization'     => 'Bearer ' . $api_key,
+                'X-SearchX-Extension' => 'woocommerce/' . SEARCHX_PLUGIN_VERSION,
                 'X-SearchX-API-Key' => $api_key,
             ),
         )
@@ -409,6 +410,15 @@ function searchx_page_roots() {
  * @param string $default Value used when neither a setting nor a constant exists.
  * @return string
  */
+function searchx_constant_names($constant_name) {
+    // SEARCHX_API_KEY is the name existing wp-config.php files already use.
+    if ('SEARCHX_SECRET_API_KEY' === $constant_name) {
+        return array('SEARCHX_SECRET_API_KEY', 'SEARCHX_API_KEY');
+    }
+
+    return array($constant_name);
+}
+
 function searchx_resolve_text($option_name, $constant_name, $default) {
     $value = get_option($option_name, '');
 
@@ -418,11 +428,13 @@ function searchx_resolve_text($option_name, $constant_name, $default) {
         return $value;
     }
 
-    if ('' !== $constant_name && defined($constant_name)) {
-        $constant_value = constant($constant_name);
+    foreach (searchx_constant_names($constant_name) as $name) {
+        if ('' !== $name && defined($name)) {
+            $constant_value = constant($name);
 
-        if (is_scalar($constant_value) && '' !== trim((string) $constant_value)) {
-            return (string) $constant_value;
+            if (is_scalar($constant_value) && '' !== trim((string) $constant_value)) {
+                return (string) $constant_value;
+            }
         }
     }
 
@@ -506,7 +518,7 @@ function searchx_config() {
         $request_mode = 'proxy';
     }
 
-    $private_api_key = searchx_resolve_text('searchx_api_key', 'SEARCHX_API_KEY', '');
+    $private_api_key = searchx_resolve_text('searchx_api_key', 'SEARCHX_SECRET_API_KEY', '');
     $public_api_key  = searchx_resolve_text('searchx_public_key', 'SEARCHX_PUBLIC_KEY', '');
 
     return apply_filters(
@@ -1295,6 +1307,7 @@ function searchx_proxy_request($request) {
     $headers = array(
         'Accept'            => 'application/json',
         'Authorization'     => 'Bearer ' . $api_key,
+        'X-SearchX-Extension' => 'woocommerce/' . SEARCHX_PLUGIN_VERSION,
         'X-SearchX-API-Key' => $api_key,
     );
 
@@ -1855,10 +1868,10 @@ function searchx_settings_fields() {
             'desc_tip' => __('Your SearchX application identifier.', 'searchx-for-woocommerce'),
         ),
         array(
-            'title'    => __('API Key', 'searchx-for-woocommerce'),
+            'title'    => __('Secret API key', 'searchx-for-woocommerce'),
             'id'       => 'searchx_api_key',
             'type'     => 'password',
-            'desc_tip' => __('Your private SearchX API key. It stays on this server: Through WordPress mode uses it for searches, and Send orders to SearchX uses it to send orders. It is never sent to the browser.', 'searchx-for-woocommerce'),
+            'desc_tip' => __('Copy the Secret API key from your store\'s API Keys page in SearchX. It stays on this server: Through WordPress mode uses it for searches, and Send orders to SearchX uses it to send orders. It is never sent to the browser.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'    => __('Search requests', 'searchx-for-woocommerce'),
@@ -1869,13 +1882,13 @@ function searchx_settings_fields() {
                 'direct' => __('Direct to SearchX (recommended)', 'searchx-for-woocommerce'),
                 'proxy'  => __('Through WordPress', 'searchx-for-woocommerce'),
             ),
-            'desc'     => __('Direct to SearchX sends searches straight from the shopper\'s browser to SearchX with a public browser key, so they put no load on WordPress. Agentic AI Search requires Direct to SearchX and the Public browser key below. Through WordPress sends each search through this site, which adds your private API key on the server.', 'searchx-for-woocommerce'),
+            'desc'     => __('Direct to SearchX sends searches straight from the shopper\'s browser to SearchX with the Public browser key, so they put no load on WordPress. Agentic AI Search requires Direct to SearchX and the Public browser key below. Through WordPress sends each search through this site, which adds your Secret API key on the server.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'    => __('Public browser key', 'searchx-for-woocommerce'),
             'id'       => 'searchx_public_key',
             'type'     => 'password',
-            'desc'     => __('Needed for Direct to SearchX. In the SearchX admin, open your application, go to API Keys, click New key, choose Public browser search and confirm with the code SearchX emails you. This key can only search, and only from the website address set on your application. Never paste the private API key here.', 'searchx-for-woocommerce'),
+            'desc'     => __('Needed for Direct to SearchX. Copy the Public browser key from your store\'s API Keys page in SearchX. It can only search, and only from the website address set on your store in SearchX. Never paste the Secret API key here.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'       => __('API URL', 'searchx-for-woocommerce'),
@@ -1883,7 +1896,7 @@ function searchx_settings_fields() {
             'type'        => 'text',
             'default'     => SEARCHX_DEFAULT_API_PAGE_URL,
             'placeholder' => SEARCHX_DEFAULT_API_PAGE_URL,
-            'desc_tip'    => __('SearchX API base URL used by the server-side proxy. This must match the environment for the configured API key.', 'searchx-for-woocommerce'),
+            'desc_tip'    => __('SearchX API base URL used by the server-side proxy. This must match the environment of your keys.', 'searchx-for-woocommerce'),
         ),
         array(
             'title'       => __('Default language', 'searchx-for-woocommerce'),
@@ -1905,7 +1918,7 @@ function searchx_settings_fields() {
             array(
                 'title'   => __('Send orders to SearchX', 'searchx-for-woocommerce'),
                 'desc'    => __('Send paid orders to SearchX for Sales from search. Off by default.', 'searchx-for-woocommerce'),
-                'desc_tip' => __('Sent from this server with your private API key when an order is paid (Processing or Completed; cash on delivery only once Completed), and again if it is cancelled or refunded: order number, status, currency, total, order date and each product\'s ID, SKU, name, quantity and price. No customer details. Needs the private API key above.', 'searchx-for-woocommerce'),
+                'desc_tip' => __('Sent from this server with your Secret API key when an order is paid (Processing or Completed; cash on delivery only once Completed), and again if it is cancelled or refunded: order number, status, currency, total, order date and each product\'s ID, SKU, name, quantity and price. No customer details. Needs the Secret API key above.', 'searchx-for-woocommerce'),
                 'id'      => 'searchx_send_orders',
                 'type'    => 'checkbox',
                 'default' => 'no',
@@ -2345,33 +2358,141 @@ function searchx_cache_cleared_notice() {
 add_action('admin_notices', 'searchx_cache_cleared_notice');
 
 /**
+ * Whether SearchX lets this key in with no Origin, as a server sends it.
+ * A Public browser key always stops at 4033 before anything else is
+ * checked, so 200, 4031 (another application's key) and 4034 (a suspended
+ * application's) can only answer a Secret API key. Null when SearchX
+ * cannot say (unreachable, an unknown key, any other answer).
+ *
+ * @return bool|null
+ */
+function searchx_key_is_secret($api_url, $app_id, $key) {
+    if ('' === (string) $api_url) {
+        return null;
+    }
+
+    $response = wp_remote_get(
+        $api_url . '/applications/' . rawurlencode((string) $app_id) . '/search-settings',
+        array(
+            'timeout'     => 3,
+            'redirection' => 0,
+            'headers'     => array(
+                'Accept'        => 'application/json',
+                'Authorization' => 'Bearer ' . $key,
+                'X-SearchX-Extension' => 'woocommerce/' . SEARCHX_PLUGIN_VERSION,
+            ),
+        )
+    );
+
+    if (is_wp_error($response)) {
+        return null;
+    }
+
+    if (200 === (int) wp_remote_retrieve_response_code($response)) {
+        return true;
+    }
+
+    $body = json_decode((string) wp_remote_retrieve_body($response), true);
+    $code = is_array($body) && isset($body['errorCode']) && is_numeric($body['errorCode']) ? (int) $body['errorCode'] : null;
+
+    if (in_array($code, array(4031, 4034), true)) {
+        return true;
+    }
+
+    return 4033 === $code ? false : null;
+}
+
+/**
  * Persist the SearchX tab fields.
  */
 function searchx_update_settings() {
+    // Direct is checked on what was posted, before anything is stored, and
+    // written only if its key passes. Saving first and switching back after
+    // would print a refused key into every page while SearchX is asked, and
+    // a page cache could keep it.
+    $refusal = searchx_direct_mode_refusal();
+
+    if ('' !== $refusal) {
+        $_POST['searchx_search_request_mode'] = 'proxy'; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verified the settings nonce before this action.
+    }
+
     woocommerce_update_options(searchx_settings_fields());
+
+    if ('' !== $refusal && class_exists('WC_Admin_Settings')) {
+        WC_Admin_Settings::add_error($refusal);
+    }
 
     $config = searchx_config();
 
-    // Direct mode with no public browser key would leave the storefront with
-    // no search and no explanation. Refuse it: the only other mode is
-    // Through WordPress, which is also what an earlier save had.
-    if ('direct' === $config['request_mode'] && '' === trim((string) $config['public_api_key'])) {
-        update_option('searchx_search_request_mode', 'proxy');
-
-        if (class_exists('WC_Admin_Settings')) {
-            WC_Admin_Settings::add_error(__('Direct to SearchX needs a public browser key. Add one under Public browser key and save again. Until then, searches keep going Through WordPress.', 'searchx-for-woocommerce'));
-        }
-    }
-
-    // Orders are sent with the private key, so the setting means nothing
+    // Orders are sent with the Secret API key, so the setting means nothing
     // without one.
     if (!defined('SEARCHX_SEND_ORDERS') && searchx_send_orders_enabled() && '' === trim((string) $config['api_key'])) {
         update_option('searchx_send_orders', 'no');
 
         if (class_exists('WC_Admin_Settings')) {
-            WC_Admin_Settings::add_error(__('Send orders to SearchX needs your private API key. Add it under API Key and turn the setting on again.', 'searchx-for-woocommerce'));
+            WC_Admin_Settings::add_error(__('Send orders to SearchX needs your Secret API key. Add it under Secret API key and turn the setting on again.', 'searchx-for-woocommerce'));
         }
     }
+}
+
+/**
+ * A posted text setting as it will resolve once saved: the posted value,
+ * else its wp-config constant, else the default (as searchx_resolve_text).
+ *
+ * @return string
+ */
+function searchx_posted_text($option_name, $constant_name, $default) {
+    // phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce verified the settings nonce before this action.
+    $value = isset($_POST[$option_name]) ? trim(sanitize_text_field(wp_unslash((string) $_POST[$option_name]))) : '';
+
+    if ('' !== $value) {
+        return $value;
+    }
+
+    foreach (searchx_constant_names($constant_name) as $name) {
+        if ('' !== $name && defined($name)) {
+            $constant_value = constant($name);
+
+            if (is_scalar($constant_value) && '' !== trim((string) $constant_value)) {
+                return trim((string) $constant_value);
+            }
+        }
+    }
+
+    return (string) $default;
+}
+
+/**
+ * Why the posted Direct to SearchX settings must not be saved, or '' when
+ * they can. Direct prints the Public browser key into every page, so it
+ * needs one, and never a Secret API key: the same key as the Secret API key
+ * field is refused at once, any other is checked with SearchX.
+ *
+ * @return string
+ */
+function searchx_direct_mode_refusal() {
+    if ('direct' !== searchx_posted_text('searchx_search_request_mode', '', 'proxy')) {
+        return '';
+    }
+
+    $public_key = searchx_posted_text('searchx_public_key', 'SEARCHX_PUBLIC_KEY', '');
+
+    if ('' === $public_key) {
+        return __('Direct to SearchX needs the Public browser key. Add it under Public browser key and save again. Until then, searches keep going Through WordPress.', 'searchx-for-woocommerce');
+    }
+
+    $app_id = searchx_posted_text('searchx_app_id', 'SEARCHX_APP_ID', '');
+    $secret = $public_key === searchx_posted_text('searchx_api_key', 'SEARCHX_SECRET_API_KEY', '')
+        || ('' !== $app_id && true === searchx_key_is_secret(
+            searchx_resolve_api_page_url(searchx_posted_text('searchx_api_page_url', 'SEARCHX_API_PAGE_URL', SEARCHX_DEFAULT_API_PAGE_URL))
+                ?: searchx_resolve_api_page_url(SEARCHX_DEFAULT_API_PAGE_URL),
+            $app_id,
+            $public_key
+        ));
+
+    return $secret
+        ? __('The Public browser key field holds a Secret API key, which Direct to SearchX would show to every visitor. Paste the Public browser key there and save again. Until then, searches keep going Through WordPress.', 'searchx-for-woocommerce')
+        : '';
 }
 add_action('woocommerce_update_options_searchx', 'searchx_update_settings');
 
@@ -2704,6 +2825,7 @@ function searchx_orders_send($order_id, $status = 'paid', $attempt = 1, $blockin
             'redirection' => 0,
             'headers'     => array(
                 'Authorization' => 'Bearer ' . trim((string) $config['api_key']),
+                'X-SearchX-Extension' => 'woocommerce/' . SEARCHX_PLUGIN_VERSION,
                 'Content-Type'  => 'application/json',
                 'Accept'        => 'application/json',
             ),
@@ -2796,3 +2918,667 @@ function searchx_register_consent_cookies() {
     wp_add_cookie_info('_sx_last_sid_' . $app_id, 'SearchX', 'statistics', __('7 days', 'searchx-for-woocommerce'), __('The last session in which the shopper used search, so an order placed later can be counted as a sale from search.', 'searchx-for-woocommerce'));
 }
 add_action('init', 'searchx_register_consent_cookies');
+
+/*
+ * -------------------------------------------------------------------------
+ * Language feeds (SX-723)
+ * -------------------------------------------------------------------------
+ *
+ * One product feed per translated language, for SearchX's Settings →
+ * Languages. The main language keeps the store's own feed; a language's
+ * feed only carries text in that language. Every item keeps the main
+ * language product ID, so it matches the main feed and the cart: SearchX
+ * only takes a language's products whose ids the main feed has.
+ *
+ * TranslatePress translates strings, so each text goes through
+ * trp_translate(). WPML keeps a product per language, so each text is read
+ * from the translated product. Products with no translated title are left
+ * out of that language.
+ *
+ * Built by WP-Cron in batches into uploads/searchx/, swapped in when the
+ * last batch is written; the feed URL serves the last complete file.
+ *
+ * ponytail: one item per product (variations are not listed) and the id is
+ * the WooCommerce product ID, as add to cart and the wishlist already assume.
+ * A main feed that lists variations or SKUs as ids needs an id option here.
+ */
+
+define('SEARCHX_FEED_BATCH_SIZE', 100);
+define('SEARCHX_FEED_BUILD_EVENT', 'searchx_build_language_feed');
+define('SEARCHX_FEED_DAILY_EVENT', 'searchx_rebuild_language_feeds');
+define('SEARCHX_FEED_STALE_SECONDS', 3600);
+
+/**
+ * The multilingual plugin the feeds are read through: 'translatepress',
+ * 'wpml' or ''.
+ *
+ * @return string
+ */
+function searchx_feed_adapter() {
+    if (function_exists('trp_translate') && class_exists('TRP_Translate_Press')) {
+        return 'translatepress';
+    }
+
+    if (defined('ICL_SITEPRESS_VERSION') && has_filter('wpml_object_id')) {
+        return 'wpml';
+    }
+
+    return '';
+}
+
+/**
+ * TranslatePress settings, or an empty array.
+ *
+ * @return array
+ */
+function searchx_trp_settings() {
+    $trp      = TRP_Translate_Press::get_trp_instance();
+    $settings = $trp ? $trp->get_component('settings') : null;
+    $values   = $settings ? $settings->get_settings() : array();
+
+    return is_array($values) ? $values : array();
+}
+
+/**
+ * The store's default language code in the multilingual plugin's own form
+ * (TranslatePress: el, en_US; WPML: el, en).
+ *
+ * @return string
+ */
+function searchx_feed_default_language() {
+    $adapter = searchx_feed_adapter();
+
+    if ('translatepress' === $adapter) {
+        $settings = searchx_trp_settings();
+
+        return isset($settings['default-language']) ? (string) $settings['default-language'] : '';
+    }
+
+    if ('wpml' === $adapter) {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+        return (string) apply_filters('wpml_default_language', null);
+    }
+
+    return '';
+}
+
+/**
+ * Translated languages that get a feed, code => name. The default language
+ * is left out: it is the store's own feed.
+ *
+ * @return array<string, string>
+ */
+function searchx_feed_languages() {
+    $adapter   = searchx_feed_adapter();
+    $default   = searchx_feed_default_language();
+    $languages = array();
+
+    if ('translatepress' === $adapter) {
+        $settings = searchx_trp_settings();
+        $codes    = isset($settings['translation-languages']) && is_array($settings['translation-languages'])
+            ? $settings['translation-languages']
+            : array();
+
+        foreach ($codes as $code) {
+            $languages[(string) $code] = (string) $code;
+        }
+    } elseif ('wpml' === $adapter) {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+        $active = apply_filters('wpml_active_languages', null, array('skip_missing' => 0));
+
+        foreach (is_array($active) ? $active : array() as $code => $language) {
+            $name = is_array($language) && !empty($language['native_name']) ? $language['native_name'] : $code;
+            $languages[(string) $code] = (string) $name;
+        }
+    }
+
+    unset($languages[$default]);
+
+    // Codes go into a query string and a file name.
+    foreach (array_keys($languages) as $code) {
+        if (!preg_match('/^[A-Za-z0-9_-]{2,20}$/', $code)) {
+            unset($languages[$code]);
+        }
+    }
+
+    return $languages;
+}
+
+/**
+ * The public feed URL of one language.
+ *
+ * @param string $language Language code.
+ * @return string
+ */
+function searchx_feed_url($language) {
+    return add_query_arg('searchx_feed', rawurlencode($language), home_url('/'));
+}
+
+/**
+ * Where a language's feed is written.
+ *
+ * @param string $language Language code.
+ * @return string
+ */
+function searchx_feed_path($language) {
+    $uploads = wp_upload_dir(null, false);
+
+    return trailingslashit($uploads['basedir']) . 'searchx/feed-' . strtolower($language) . '.xml';
+}
+
+/**
+ * Text TranslatePress would show for a product text on a page in $language,
+ * from its stored translations only: machine translation is switched off
+ * for the call, so building a feed never spends the store's translation
+ * quota.
+ *
+ * Strings are matched as a page renders them: texturized, and long texts
+ * through wpautop, because TranslatePress stores the text nodes of rendered
+ * pages.
+ *
+ * @param string $text     Text in the default language.
+ * @param string $language TranslatePress language code.
+ * @param bool   $html     Whether the text is post content.
+ * @return array{0: string, 1: bool} The text and whether it was translated.
+ */
+function searchx_trp_text($text, $language, $html = false) {
+    $source = wptexturize((string) $text);
+
+    if ($html) {
+        $source = wpautop($source);
+    }
+
+    $original = searchx_feed_plain($source);
+
+    if ('' === $original) {
+        return array('', false);
+    }
+
+    add_filter('trp_allow_machine_translation_for_string', '__return_false', PHP_INT_MAX);
+    $translated = searchx_feed_plain(trp_translate($source, $language, false));
+    remove_filter('trp_allow_machine_translation_for_string', '__return_false', PHP_INT_MAX);
+
+    if ('' === $translated) {
+        return array($original, false);
+    }
+
+    return array($translated, $translated !== $original);
+}
+
+/**
+ * Plain text for the feed: tags removed, entities decoded, spaces collapsed.
+ *
+ * @param string $text Text or HTML.
+ * @return string
+ */
+function searchx_feed_plain($text) {
+    $text = html_entity_decode(wp_strip_all_tags((string) $text, true), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+    return trim(preg_replace('/\s+/u', ' ', $text));
+}
+
+/**
+ * A product's category path, "Parent > Child", from its first category.
+ *
+ * @param int $product_id Product ID.
+ * @return string[] Names from the top down.
+ */
+function searchx_feed_category_path($product_id) {
+    $terms = get_the_terms($product_id, 'product_cat');
+
+    if (!is_array($terms) || empty($terms)) {
+        return array();
+    }
+
+    $term  = $terms[0];
+    $names = array($term->name);
+
+    foreach (get_ancestors($term->term_id, 'product_cat', 'taxonomy') as $ancestor_id) {
+        $ancestor = get_term($ancestor_id, 'product_cat');
+
+        if ($ancestor && !is_wp_error($ancestor)) {
+            array_unshift($names, $ancestor->name);
+        }
+    }
+
+    return $names;
+}
+
+/**
+ * One feed item for a product in a language, or null when the product has
+ * no translation there.
+ *
+ * @param WC_Product $product  Product in the default language.
+ * @param string     $language Language code.
+ * @param string     $adapter  'translatepress' or 'wpml'.
+ * @return array|null
+ */
+function searchx_feed_item($product, $language, $adapter) {
+    $id = $product->get_id();
+
+    if ('translatepress' === $adapter) {
+        list($title, $translated) = searchx_trp_text($product->get_name(), $language);
+
+        if (!$translated) {
+            return null;
+        }
+
+        $description = $product->get_short_description();
+        $description = '' !== trim(wp_strip_all_tags($description)) ? $description : $product->get_description();
+        list($description) = searchx_trp_text($description, $language, true);
+
+        $path = array();
+        foreach (searchx_feed_category_path($id) as $name) {
+            list($path[]) = searchx_trp_text($name, $language);
+        }
+
+        $trp  = TRP_Translate_Press::get_trp_instance();
+        $link = $trp->get_component('url_converter')->get_url_for_language($language, get_permalink($id), '');
+    } else {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+        $translated_id = (int) apply_filters('wpml_object_id', $id, 'product', false, $language);
+        $translation   = $translated_id && $translated_id !== $id ? wc_get_product($translated_id) : null;
+
+        if (!$translation || 'publish' !== $translation->get_status()) {
+            return null;
+        }
+
+        $title       = searchx_feed_plain($translation->get_name());
+        $description = $translation->get_short_description();
+        $description = searchx_feed_plain('' !== trim(wp_strip_all_tags($description)) ? $description : $translation->get_description());
+        $path        = searchx_feed_category_path($translated_id);
+        $link        = get_permalink($translated_id);
+    }
+
+    if ('' === $title) {
+        return null;
+    }
+
+    $image = $product->get_image_id() ? wp_get_attachment_url($product->get_image_id()) : '';
+
+    // A variable product is priced at its cheapest variation, as its page
+    // shows: that one variation's regular and sale price, never the lowest of
+    // each from two different variations (a sale above the regular price).
+    if ($product->is_type('variable')) {
+        $prices     = $product->get_variation_prices();
+        $cheapest   = key($prices['price']);
+        $price      = null !== $cheapest ? $prices['regular_price'][$cheapest] : '';
+        $sale_price = null !== $cheapest && $prices['price'][$cheapest] < $price ? $prices['price'][$cheapest] : '';
+    } else {
+        $price      = '' !== (string) $product->get_regular_price() ? $product->get_regular_price() : $product->get_price();
+        $sale_price = $product->is_on_sale() ? $product->get_sale_price() : '';
+    }
+
+    return array(
+        'id'           => (string) $id,
+        'title'        => $title,
+        'description'  => $description,
+        'link'         => (string) $link,
+        'image_link'   => (string) $image,
+        'price'        => $price,
+        'sale_price'   => $sale_price !== $price ? $sale_price : '',
+        'availability' => $product->is_in_stock() ? 'in_stock' : 'out_of_stock',
+        'product_type' => implode(' > ', array_filter($path, 'strlen')),
+    );
+}
+
+/**
+ * An item as Google Shopping RSS, which SearchX reads as a Google feed.
+ *
+ * @param array  $item     From searchx_feed_item().
+ * @param string $currency ISO currency.
+ * @return string
+ */
+function searchx_feed_item_xml($item, $currency) {
+    $xml = "<item>\n";
+
+    $fields = array(
+        'g:id'           => $item['id'],
+        'title'          => $item['title'],
+        'description'    => $item['description'],
+        'link'           => $item['link'],
+        'g:image_link'   => $item['image_link'],
+        'g:price'        => '' !== (string) $item['price'] ? wc_format_decimal($item['price'], 2) . ' ' . $currency : '',
+        'g:sale_price'   => '' !== (string) $item['sale_price'] ? wc_format_decimal($item['sale_price'], 2) . ' ' . $currency : '',
+        'g:availability' => $item['availability'],
+        'g:product_type' => $item['product_type'],
+    );
+
+    foreach ($fields as $tag => $value) {
+        if ('' === (string) $value) {
+            continue;
+        }
+
+        // Characters XML 1.0 does not allow are dropped rather than breaking the file.
+        $value = preg_replace('/[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/u', '', (string) $value);
+        $xml  .= '<' . $tag . '>' . htmlspecialchars((string) $value, ENT_XML1 | ENT_QUOTES, 'UTF-8') . '</' . $tag . ">\n";
+    }
+
+    return $xml . "</item>\n";
+}
+
+/**
+ * Start building a language's feed unless a build is already running.
+ *
+ * @param string $language Language code.
+ * @return bool Whether a build was started.
+ */
+function searchx_feed_start($language) {
+    $state = get_option('searchx_feed_build_' . strtolower($language));
+
+    if (is_array($state) && isset($state['started']) && time() - (int) $state['started'] < SEARCHX_FEED_STALE_SECONDS) {
+        return false;
+    }
+
+    update_option('searchx_feed_build_' . strtolower($language), array('offset' => 0, 'count' => 0, 'started' => time()), false);
+    wp_schedule_single_event(time(), SEARCHX_FEED_BUILD_EVENT, array($language));
+
+    return true;
+}
+
+/**
+ * Write one batch of a language's feed; the last batch swaps the new file
+ * in. A failed build leaves the last complete feed in place.
+ *
+ * @param string $language Language code.
+ * @return bool Whether the feed is complete.
+ */
+function searchx_feed_build_batch($language) {
+    $adapter   = searchx_feed_adapter();
+    $languages = searchx_feed_languages();
+    $key       = 'searchx_feed_build_' . strtolower($language);
+    $state     = get_option($key);
+
+    if ('' === $adapter || !isset($languages[$language]) || !is_array($state) || !function_exists('wc_get_products')) {
+        delete_option($key);
+        return false;
+    }
+
+    $path = searchx_feed_path($language);
+    $tmp  = $path . '.tmp';
+
+    if (!wp_mkdir_p(dirname($path))) {
+        delete_option($key);
+        return false;
+    }
+
+    $offset = (int) $state['offset'];
+
+    if (0 === $offset) {
+        $header = '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
+            . '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">' . "\n<channel>\n"
+            . '<title>' . htmlspecialchars(get_bloginfo('name'), ENT_XML1 | ENT_QUOTES, 'UTF-8') . "</title>\n"
+            . '<link>' . htmlspecialchars(home_url('/'), ENT_XML1 | ENT_QUOTES, 'UTF-8') . "</link>\n";
+
+        if (false === file_put_contents($tmp, $header)) {
+            delete_option($key);
+            return false;
+        }
+    }
+
+    // WPML filters queries by language: the products are the default
+    // language's, read while it is current, and so is the currency their
+    // prices are in. The items are then read in the feed's language (links,
+    // categories), and the request's own language is put back after.
+    if ('wpml' === $adapter) {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+        $previous_language = apply_filters('wpml_current_language', null);
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public action.
+        do_action('wpml_switch_language', searchx_feed_default_language());
+    }
+
+    $products = wc_get_products(
+        array(
+            'status'     => 'publish',
+            'visibility' => 'search',
+            'type'       => array('simple', 'variable', 'grouped', 'external'),
+            'limit'      => SEARCHX_FEED_BATCH_SIZE,
+            'offset'     => $offset,
+            'orderby'    => 'ID',
+            'order'      => 'ASC',
+        )
+    );
+
+    $currency = get_woocommerce_currency();
+    $xml      = '';
+    $count    = (int) $state['count'];
+
+    if ('wpml' === $adapter) {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public action.
+        do_action('wpml_switch_language', $language);
+    }
+
+    foreach ($products as $product) {
+        $item = searchx_feed_item($product, $language, $adapter);
+
+        if (null !== $item) {
+            $xml .= searchx_feed_item_xml($item, $currency);
+            $count++;
+        }
+    }
+
+    if ('wpml' === $adapter) {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public action.
+        do_action('wpml_switch_language', $previous_language);
+    }
+
+    $done = count($products) < SEARCHX_FEED_BATCH_SIZE;
+
+    if ($done) {
+        $xml .= "</channel>\n</rss>\n";
+    }
+
+    if (false === file_put_contents($tmp, $xml, FILE_APPEND)) {
+        delete_option($key);
+        return false;
+    }
+
+    if (!$done) {
+        update_option($key, array('offset' => $offset + SEARCHX_FEED_BATCH_SIZE, 'count' => $count, 'started' => (int) $state['started']), false);
+        wp_schedule_single_event(time(), SEARCHX_FEED_BUILD_EVENT, array($language));
+
+        return false;
+    }
+
+    // An atomic swap on the same disk. On Windows a rename onto a file being
+    // served can fail: copy over it instead, and never leave the .tmp behind.
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.rename_rename
+    if (!@rename($tmp, $path) && !copy($tmp, $path)) {
+        wp_delete_file($tmp);
+        delete_option($key);
+        return false;
+    }
+    if (file_exists($tmp)) {
+        wp_delete_file($tmp);
+    }
+
+    $meta              = get_option('searchx_feed_meta', array());
+    $meta              = is_array($meta) ? $meta : array();
+    $meta[$language]   = array('built_at' => time(), 'count' => $count);
+    update_option('searchx_feed_meta', $meta, false);
+    delete_option($key);
+
+    return true;
+}
+
+/**
+ * The build event: batches until the feed is done or about 20 seconds have
+ * passed, so a quiet store needs one cron run, not one per batch. Past that
+ * the next batch is already scheduled.
+ *
+ * ponytail: a fixed time budget, well under the usual 30 second limit; a
+ * very slow store finishes over more runs.
+ *
+ * @param string $language Language code.
+ */
+function searchx_feed_build_run($language) {
+    $until = microtime(true) + 20;
+
+    while (!searchx_feed_build_batch($language) && microtime(true) < $until) {
+        // An unfinished batch schedules the next; a failed one does not.
+        $next = wp_next_scheduled(SEARCHX_FEED_BUILD_EVENT, array($language));
+
+        if (false === $next) {
+            return;
+        }
+
+        wp_unschedule_event($next, SEARCHX_FEED_BUILD_EVENT, array($language));
+    }
+}
+add_action(SEARCHX_FEED_BUILD_EVENT, 'searchx_feed_build_run');
+
+/**
+ * Run due cron events in the background. The feed is served on init
+ * priority 1 and exits, before WordPress runs cron on init, so a store whose
+ * only visitor is SearchX would otherwise never build or rebuild its feeds.
+ */
+function searchx_feed_spawn_cron() {
+    if ((!defined('DISABLE_WP_CRON') || !DISABLE_WP_CRON) && function_exists('spawn_cron')) {
+        spawn_cron();
+    }
+}
+
+/**
+ * Rebuild every language's feed (daily).
+ */
+function searchx_feed_rebuild_all() {
+    foreach (array_keys(searchx_feed_languages()) as $language) {
+        searchx_feed_start($language);
+    }
+}
+add_action(SEARCHX_FEED_DAILY_EVENT, 'searchx_feed_rebuild_all');
+
+/**
+ * Keep the daily rebuild scheduled while a multilingual plugin is active.
+ */
+function searchx_feed_schedule() {
+    $active    = '' !== searchx_feed_adapter();
+    $scheduled = wp_next_scheduled(SEARCHX_FEED_DAILY_EVENT);
+
+    if ($active && !$scheduled) {
+        wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', SEARCHX_FEED_DAILY_EVENT);
+    } elseif (!$active && $scheduled) {
+        wp_clear_scheduled_hook(SEARCHX_FEED_DAILY_EVENT);
+    }
+}
+add_action('init', 'searchx_feed_schedule', 20);
+
+/**
+ * Serve ?searchx_feed={language}: the last complete file. Before the first
+ * one exists the build is started and the answer is 503 with Retry-After,
+ * so SearchX tries again.
+ *
+ * Served on init, before the page is rendered: TranslatePress buffers the
+ * page from init and would otherwise treat the feed as a page.
+ */
+function searchx_feed_serve() {
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- a public, read-only feed.
+    if (!isset($_GET['searchx_feed']) || is_admin()) {
+        return;
+    }
+
+    // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- a public, read-only feed.
+    $language  = sanitize_text_field(wp_unslash($_GET['searchx_feed']));
+    $languages = searchx_feed_languages();
+
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+
+    if (!isset($languages[$language])) {
+        status_header(404);
+        header('Content-Type: text/plain; charset=UTF-8');
+        echo esc_html__('No SearchX feed for this language.', 'searchx-for-woocommerce');
+        exit;
+    }
+
+    $path = searchx_feed_path($language);
+
+    if (!is_readable($path)) {
+        searchx_feed_start($language);
+        searchx_feed_spawn_cron();
+        status_header(503);
+        header('Retry-After: 600');
+        header('Content-Type: text/plain; charset=UTF-8');
+        echo esc_html__('The SearchX feed for this language is being built. Try again in a few minutes.', 'searchx-for-woocommerce');
+        exit;
+    }
+
+    status_header(200);
+    header('Content-Type: application/xml; charset=UTF-8');
+    header('Content-Length: ' . filesize($path));
+    header('Last-Modified: ' . gmdate('D, d M Y H:i:s', filemtime($path)) . ' GMT');
+    header('X-Robots-Tag: noindex');
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_readfile -- streams a large file.
+    readfile($path);
+    // The daily rebuild is a cron event too.
+    searchx_feed_spawn_cron();
+    exit;
+}
+add_action('init', 'searchx_feed_serve', 1);
+
+/**
+ * WPML: a product added to the cart from search is the main language's;
+ * put the current language's translation in the cart instead.
+ *
+ * @param int $product_id Product ID being added.
+ * @return int
+ */
+function searchx_wpml_cart_product($product_id) {
+    if ('wpml' !== searchx_feed_adapter()) {
+        return $product_id;
+    }
+
+    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WPML owns this public filter.
+    $translated = (int) apply_filters('wpml_object_id', $product_id, get_post_type($product_id), true);
+
+    return $translated > 0 ? $translated : $product_id;
+}
+add_filter('woocommerce_add_to_cart_product_id', 'searchx_wpml_cart_product');
+
+/**
+ * The language feeds on the SearchX settings tab: one URL per translated
+ * language, to add in SearchX under Settings → Languages.
+ */
+function searchx_feed_settings_section() {
+    $adapter = searchx_feed_adapter();
+
+    if ('' === $adapter) {
+        return;
+    }
+
+    $meta = get_option('searchx_feed_meta', array());
+    $meta = is_array($meta) ? $meta : array();
+
+    echo '<div class="searchx-language-feeds" style="margin: 1em 0; padding: 12px 16px; border: 1px solid #c3c4c7; background: #fff;">';
+    echo '<p style="margin: 0 0 8px;"><strong>' . esc_html__('Language feeds', 'searchx-for-woocommerce') . '</strong> (' . esc_html('translatepress' === $adapter ? 'TranslatePress' : 'WPML') . ')</p>';
+    echo '<p style="margin: 4px 0 8px;">' . esc_html__('Your main language keeps your own product feed. In SearchX, open your store\'s Settings → Languages and add each language below with its feed URL. Only products with a translated title are listed, with the same product IDs as your main language. The feeds are rebuilt daily.', 'searchx-for-woocommerce') . '</p>';
+
+    $languages = searchx_feed_languages();
+
+    if (empty($languages)) {
+        echo '<p style="margin: 4px 0 0;">' . esc_html__('No translated languages yet.', 'searchx-for-woocommerce') . '</p></div>';
+        return;
+    }
+
+    echo '<table class="widefat striped" style="max-width: 960px;"><thead><tr>';
+    echo '<th>' . esc_html__('Language', 'searchx-for-woocommerce') . '</th>';
+    echo '<th>' . esc_html__('Feed URL', 'searchx-for-woocommerce') . '</th>';
+    echo '<th>' . esc_html__('Last built', 'searchx-for-woocommerce') . '</th>';
+    echo '</tr></thead><tbody>';
+
+    foreach ($languages as $code => $name) {
+        $built = isset($meta[$code]['built_at']) ? (int) $meta[$code]['built_at'] : 0;
+        $count = isset($meta[$code]['count']) ? (int) $meta[$code]['count'] : 0;
+
+        echo '<tr><td>' . esc_html($name) . ($name !== $code ? ' <code>' . esc_html($code) . '</code>' : '') . '</td>';
+        echo '<td><input type="text" readonly class="large-text code" onclick="this.select();" value="' . esc_attr(searchx_feed_url($code)) . '" /></td>';
+        echo '<td>' . ($built
+            /* translators: 1: date and time, 2: number of products */
+            ? esc_html(sprintf(_n('%1$s, %2$d product', '%1$s, %2$d products', $count, 'searchx-for-woocommerce'), wp_date(get_option('date_format') . ' ' . get_option('time_format'), $built), $count))
+            : esc_html__('Not built yet: it starts the first time the URL is opened.', 'searchx-for-woocommerce')) . '</td></tr>';
+    }
+
+    echo '</tbody></table></div>';
+}
+add_action('woocommerce_settings_tabs_searchx', 'searchx_feed_settings_section', 20);

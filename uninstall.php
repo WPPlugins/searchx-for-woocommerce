@@ -90,6 +90,8 @@ delete_option('searchx_settings_cache_keys');
 
 wp_clear_scheduled_hook('searchx_refresh_sdk_cache_event');
 wp_clear_scheduled_hook('searchx_refresh_settings_cache_event');
+wp_clear_scheduled_hook('searchx_rebuild_language_feeds');
+wp_unschedule_hook('searchx_build_language_feed');
 
 // Order posts still waiting in Action Scheduler.
 if (function_exists('as_unschedule_all_actions')) {
@@ -112,6 +114,13 @@ foreach (array_unique($searchx_sdk_cache_directories) as $searchx_sdk_cache_dire
             wp_delete_file($searchx_sdk_cache_file);
         }
     }
+
+    // Language feeds and the temporary files of a build in progress.
+    foreach ((array) glob(trailingslashit($searchx_sdk_cache_directory) . 'feed-*.xml*') as $searchx_feed_file) {
+        if (is_file($searchx_feed_file)) {
+            wp_delete_file($searchx_feed_file);
+        }
+    }
 }
 
 // Rate-limit counters use bucketed/hash-based transient names, so uninstall
@@ -120,5 +129,7 @@ global $wpdb;
 $wpdb->query(
     "DELETE FROM {$wpdb->options}
      WHERE option_name LIKE '\_transient\_searchx\_%'
-        OR option_name LIKE '\_transient\_timeout\_searchx\_%'"
+        OR option_name LIKE '\_transient\_timeout\_searchx\_%'
+        OR option_name = 'searchx_feed_meta'
+        OR option_name LIKE 'searchx\_feed\_build\_%'"
 );
