@@ -3,7 +3,7 @@
 Plugin Name: SearchX for WooCommerce
 Plugin URI: https://searchxengine.ai/docs/integration-woocommerce
 Description: AI-powered live search for WooCommerce — instant results, typo tolerance, Greeklish, smart filters and search analytics, powered by the SearchX service.
-Version: 2.8.1
+Version: 2.8.2
 Author: SearchX
 Author URI: https://searchxengine.ai
 License: GPLv2 or later
@@ -12,7 +12,7 @@ Requires Plugins: woocommerce
 Requires at least: 6.5
 Requires PHP: 7.4
 WC requires at least: 8.0
-WC tested up to: 11.3
+WC tested up to: 11.4
 Text Domain: searchx-for-woocommerce
 */
 
@@ -20,7 +20,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('SEARCHX_PLUGIN_VERSION', '2.8.1');
+define('SEARCHX_PLUGIN_VERSION', '2.8.2');
 define('SEARCHX_DEFAULT_API_PAGE_URL', 'https://admin.searchxengine.ai/api/v1');
 define('SEARCHX_DEFAULT_SDK_URL', 'https://sdk.searchxengine.ai/searchx-sdk.umd.js');
 define('SEARCHX_SDK_ARTIFACTS_URL', 'https://sdk.searchxengine.ai/sdk-artifacts.json');

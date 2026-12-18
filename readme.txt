@@ -4,7 +4,7 @@ Tags: woocommerce, search, live search, product search, analytics
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.8.1
+Stable tag: 2.8.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -238,6 +238,9 @@ See the "External services" section above. Search queries and anonymous analytic
 
 == Changelog ==
 
+= 2.8.2 =
+* Tested up to WordPress 7.2 and WooCommerce 11.4. Nothing changes in how the plugin works.
+
 = 2.8.1 =
 * The plugin tells SearchX which version it is when it calls SearchX, so your store's page in SearchX can show whether an update is available.
 
@@ -294,6 +297,9 @@ See the "External services" section above. Search queries and anonymous analytic
 * HPOS and Cart/Checkout blocks compatibility declarations.
 
 == Upgrade Notice ==
+
+= 2.8.2 =
+Marks the plugin as tested with WordPress 7.2 and WooCommerce 11.4.
 
 = 2.8.1 =
 Lets SearchX show whether your plugin is up to date.
